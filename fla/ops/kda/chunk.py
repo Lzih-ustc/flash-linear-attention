@@ -161,6 +161,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             dht=dht,
             g=g_cumsum,
             g_org=g_input if ctx.use_gate_in_kernel else None,
+            g_input_for_cp=g_input,
             state_v_first=ctx.state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,

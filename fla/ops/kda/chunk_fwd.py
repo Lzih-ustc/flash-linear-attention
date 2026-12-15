@@ -7,6 +7,8 @@
 
 import torch
 
+import fla.ops.kda.kcp_npu_compat as kcp_npu_compat
+from fla.utils import IS_NPU
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process, compress_h0
@@ -42,6 +44,9 @@ def chunk_kda_fwd(
     use_graph: bool = False,
     chunk_offsets: torch.LongTensor | None = None,
 ):
+    # Preserve per-token gate inputs for the NPU CP affine-summary bridge.
+    g_input = g
+
     # Apply gate activation
     g_org = None
     if use_gate_in_kernel:
@@ -84,18 +89,34 @@ def chunk_kda_fwd(
     )
 
     if cp_context is not None:
-        initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
-            k=kg,
-            w=w,
-            u=u,
-            gk=g,
-            cu_seqlens=cu_seqlens,
-            initial_state=initial_state,
-            context=cp_context,
-            chunk_size=chunk_size,
-            state_v_first=state_v_first,
-            use_graph=use_graph,
-        )
+        if IS_NPU:
+            initial_state = kcp_npu_compat.kda_cp_fwd_state_npu(
+                q=q,
+                k=k,
+                v=v,
+                g=g_input,
+                beta=beta,
+                context=cp_context,
+                use_gate_in_kernel=use_gate_in_kernel,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                lower_bound=lower_bound,
+                state_v_first=state_v_first,
+                use_graph=use_graph,
+            )
+        else:
+            initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+                k=kg,
+                w=w,
+                u=u,
+                gk=g,
+                cu_seqlens=cu_seqlens,
+                initial_state=initial_state,
+                context=cp_context,
+                chunk_size=chunk_size,
+                state_v_first=state_v_first,
+                use_graph=use_graph,
+            )
 
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=kg,

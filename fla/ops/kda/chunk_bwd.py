@@ -6,6 +6,7 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import torch
+import fla.ops.kda.kcp_npu_compat as kcp_npu_compat
 import triton
 import triton.language as tl
 
@@ -21,7 +22,7 @@ from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2
-from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_NPU, IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, autotune_cache_kwargs, check_shared_mem
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
@@ -471,6 +472,7 @@ def chunk_kda_bwd(
     dht: torch.Tensor,
     g: torch.Tensor | None = None,
     g_org: torch.Tensor | None = None,
+    g_input_for_cp: torch.Tensor | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
@@ -553,24 +555,47 @@ def chunk_kda_bwd(
     )
 
     if cp_context is not None:
-        # initial_state is None in the CP mode
-        # We only need to compute dht of current rank and pass it to the backward kernel
-        dht, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
-            q=qg,
-            k=kg,
-            w=w,
-            do=do,
-            dv=dv,
-            gk=g,
-            scale=scale,
-            cu_seqlens=cu_seqlens,
-            dht=dht,
-            initial_state=initial_state,
-            context=cp_context,
-            chunk_size=chunk_size,
-            state_v_first=state_v_first,
-            use_graph=use_graph,
-        )
+        # The Ascend bridge replaces only upstream CP's unsupported generic
+        # affine-gradient summary kernel. Local KDA backward stays upstream.
+        if IS_NPU:
+            if g_input_for_cp is None:
+                raise ValueError("The Ascend KCP bridge requires saved per-token gate inputs")
+            dht, initial_state = kcp_npu_compat.kda_cp_bwd_dht_npu(
+                q=q,
+                k=k,
+                v=v,
+                g=g_input_for_cp,
+                beta=beta,
+                do=do,
+                scale=scale,
+                context=cp_context,
+                use_gate_in_kernel=use_gate_in_kernel,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                lower_bound=lower_bound,
+                state_v_first=state_v_first,
+                use_graph=use_graph,
+                dht=dht,
+            )
+        else:
+            # initial_state is None in the CP mode; only the boundary state
+            # gradient is propagated to preceding ranks.
+            dht, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
+                q=qg,
+                k=kg,
+                w=w,
+                do=do,
+                dv=dv,
+                gk=g,
+                scale=scale,
+                cu_seqlens=cu_seqlens,
+                dht=dht,
+                initial_state=initial_state,
+                context=cp_context,
+                chunk_size=chunk_size,
+                state_v_first=state_v_first,
+                use_graph=use_graph,
+            )
 
     dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
         q=qg,
