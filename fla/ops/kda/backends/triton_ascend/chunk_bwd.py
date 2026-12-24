@@ -23,6 +23,10 @@ from fla.ops.common.backends.triton_ascend.chunk_delta_h import (
     need_dma_mask,
     need_kv_dma_mask,
 )
+from fla.ops.kda.backends.triton_ascend.wy_bwd_cube import (
+    chunk_kda_bwd_wy_dqkg_cube_npu,
+    use_wy_cube_npu,
+)
 from fla.ops.kda.backends.triton_ascend.wy_tail import wy_tail_only
 from fla.ops.kda.chunk_bwd_o import chunk_kda_bwd_dAv
 from fla.ops.kda.chunk_bwd_wy import chunk_kda_bwd_wy_dqkg
@@ -1146,6 +1150,24 @@ def chunk_kda_bwd_wy_dqkg_npu(
         raise ValueError(f'KDA Ascend bwd requires chunk_size % {SUB_CHUNK_SIZE} == 0, got {BT}')
     if BT % _BC != 0:
         raise ValueError(f'KDA Ascend bwd requires chunk_size % {_BC} == 0, got {BT}')
+    if use_wy_cube_npu() and dAqk is None and cu_seqlens is None and not use_graph and BT == 64:
+        return chunk_kda_bwd_wy_dqkg_cube_npu(
+            q=q,
+            k=k,
+            v=v,
+            v_new=v_new,
+            g=g,
+            beta=beta,
+            A=A,
+            h=h,
+            do=do,
+            dh=dh,
+            dv=dv,
+            scale=scale,
+            state_v_first=state_v_first,
+            chunk_size=BT,
+        )
+
     padding = None
     if not use_graph and not _full_chunks and not _feature_padded and T >= 1024 and K == V == 128 and BT == 64:
         padding = _varlen_padding(cu_seqlens, cu_seqlens_cpu, BT, k.device)
