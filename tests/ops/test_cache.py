@@ -10,7 +10,10 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.modules.conv.triton.kernels import causal_conv1d_bwd_kernel, causal_conv1d_fwd_kernel
+from fla.modules.causal_conv1d.ops import causal_conv1d_bwd_kernel, causal_conv1d_fwd_kernel
+from fla.modules.norm.l2norm import l2norm_bwd_kernel, l2norm_fwd_kernel
+from fla.modules.token_shift.ops import token_shift_bwd_kernel, token_shift_fwd_kernel
+from fla.ops.gla.chunk import chunk_gla_bwd_kernel_inter
 from fla.ops.utils.cache import AutotuneKey, fla_cache_autotune
 from fla.utils import device
 
@@ -36,7 +39,10 @@ def _optional_restore_kernel(x, y, N, BLOCK_SIZE: tl.constexpr):
         tl.store(y + idx, tl.zeros_like(idx), mask=mask)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() and device != "npu",
+    reason="requires CUDA or NPU",
+)
 def test_fla_cache_autotune_handles_none_restore_value():
     """A None argument listed in restore_value must not crash autotuning.
 
@@ -61,20 +67,49 @@ def test_fla_cache_autotune_handles_none_restore_value():
     assert torch.equal(y2, torch.zeros(M, dtype=torch.int32, device=device))
 
 
-@pytest.mark.parametrize("kernel", [causal_conv1d_fwd_kernel, causal_conv1d_bwd_kernel])
-def test_causal_conv1d_autotune_key_excludes_unused_nb(kernel):
-    """NB (ceil(B*T / 1024)) is never read inside either kernel body, so it must not sit in the
-    autotune key: leaving it in forces a redundant re-tune on every distinct B*T even though D
-    and W, the values that actually pick the fastest config, are unchanged.
-    """
-    autotuner = kernel.fn
+@pytest.mark.parametrize("autotuner", [
+    pytest.param(causal_conv1d_fwd_kernel.fn, id="causal_conv1d_fwd"),
+    pytest.param(causal_conv1d_bwd_kernel.fn, id="causal_conv1d_bwd"),
+    pytest.param(token_shift_fwd_kernel.fn, id="token_shift_fwd"),
+    pytest.param(token_shift_bwd_kernel.fn, id="token_shift_bwd"),
+    pytest.param(l2norm_fwd_kernel, id="l2norm_fwd"),
+    pytest.param(l2norm_bwd_kernel, id="l2norm_bwd"),
+])
+def test_kernels_do_not_take_unused_nb(autotuner):
+    """Changing the row-count bucket must not require a new tuning round or JIT specialization."""
     assert 'NB' not in autotuner.keys
+    assert 'NB' not in autotuner.arg_names
 
-    arg_names = autotuner.arg_names
 
-    def build_key(nb):
-        values = {'D': 64, 'W': 4, 'NB': nb}
-        args = tuple(values.get(name) for name in arg_names)
-        return AutotuneKey.build(arg_names, autotuner.keys, args, {})
+@pytest.mark.parametrize(
+    ('BK', 'num_warps', 'accepted'),
+    [
+        pytest.param(32, 4, False, id='unsafe-wgmma'),
+        pytest.param(64, 2, False, id='oversized-key-tile'),
+        pytest.param(32, 2, True, id='builtin-config'),
+        pytest.param(16, 4, True, id='external-config'),
+    ],
+)
+def test_gla_cached_config_respects_pruning(monkeypatch, BK, num_warps, accepted):
+    autotuner = chunk_gla_bwd_kernel_inter.fn
+    configs = [triton.Config({'BK': bk, 'BV': 64}, num_warps=2, num_stages=2) for bk in (32, 64)]
+    cfg = triton.Config({'BK': BK, 'BV': 64}, num_warps=num_warps, num_stages=2)
+    key = AutotuneKey(autotune_key=(64, True, 32, 64))
+    monkeypatch.setattr('fla.ops.gla.chunk.IS_NVIDIA_HOPPER', True)
+    monkeypatch.setattr('fla.ops.gla.chunk.TRITON_ABOVE_3_6_0', True)
+    monkeypatch.setattr('fla.ops.gla.chunk.TRITON_ABOVE_3_8_0', False)
+    monkeypatch.setattr(autotuner, 'configs', configs)
+    monkeypatch.setattr(autotuner, 'cache', {key.autotune_key: cfg})
+    monkeypatch.setattr('fla.ops.utils.cache.load_cached_config', lambda kernel_name, key: {
+        'kwargs': cfg.kwargs,
+        'num_warps': cfg.num_warps,
+        'num_stages': cfg.num_stages,
+        'num_ctas': 1,
+    })
 
-    assert build_key(nb=5).autotune_key == build_key(nb=7).autotune_key
+    autotuner.maybe_load_cached_config(key=key, nargs={}, runtime_kwargs={'K': 32, 'V': 64, 'STATE_V_FIRST': True})
+
+    if accepted:
+        assert autotuner.cache[key.autotune_key].all_kwargs() == cfg.all_kwargs()
+    else:
+        assert key.autotune_key not in autotuner.cache

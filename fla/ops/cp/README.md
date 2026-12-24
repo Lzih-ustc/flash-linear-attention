@@ -2,6 +2,8 @@
 
 Context Parallel of Linear Attention (alias KCP in Moonshot) is context parallelism designed for delta-rule recurrent models such as GDN (Gated Delta Rule), GDP (Gated DeltaProduct), and KDA (Kimi Delta Attention). It enables efficient distributed training by partitioning the sequence dimension across ranks, with each rank processing a local token chunk and CP automatically synchronizing cross-rank states.
 
+Delta-rule CP affine chains, including intra-card CP, use TF32x3 on NVIDIA Ampere or newer (compute capability >= 8.0) and IEEE FP32 on Ascend. Other devices raise an error before CP kernel execution. Precision is selected by the backend; input tensor dtypes are unchanged.
+
 ## Quick Start
 
 ### Build CP Context
@@ -27,7 +29,7 @@ cp_context = build_cp_context(
 ### Causal Conv1d
 
 ```python
-from fla.modules.convolution import causal_conv1d
+from fla.modules.causal_conv1d import causal_conv1d
 
 # x_local is the rank-local chunk: [1, T_local, D]
 y_local, _ = causal_conv1d(
@@ -156,8 +158,8 @@ GDN's scalar gate is cheap to apply inside kernels, so we pass the **original** 
 KDA's per-dim gate $\mathrm{Diag}(\alpha_t) \in \mathbb{R}^{d_k \times d_k}$ would be expensive to apply inside kernels. Instead, we **pre-gate** the tensors during the WY representation step:
 
 - **Gate**: $\alpha_t \in [0,1]^{d_k}$, one value per dimension per token
-- **Code**: `g` shape `[B, T, H, K]` where $\alpha = \exp_2(g)$; processed by `kda_gate_chunk_cumsum`
-- **Pre-gated tensors** (from `chunk_kda_fwd_intra` / `recompute_w_u_fwd`):
+- **Code**: `g` shape `[B, T, H, K]` where $\alpha = \exp_2(g)$; processed by `chunk_gate_cumsum_fwd`
+- **Pre-gated tensors** (from `chunk_kda_fwd_intra` / `chunk_kda_fwd_wy`):
   - `kg`: row $r$ is $\boldsymbol{k}^r \odot \gamma^{r \to C}$, i.e., `k * exp2(gk_last - gk)`
   - `qg`: row $r$ is $\boldsymbol{q}^r \odot \gamma^{r}$, i.e., `q * exp2(gk)` (saved for backward)
 - **Kernel input**: Pre-gated `kg` (and `qg` in backward), plus `gk=g` for inter-chunk decay
@@ -250,7 +252,7 @@ The following examples show how CP integrates with the existing kernel interface
 
 ```python
 g = chunk_local_cumsum(g, chunk_size=64, scale=RCP_LN2)
-w, u = recompute_w_u_fwd(k, v, beta, A, g=g)
+w, u = chunk_gated_delta_rule_fwd_wy(k, v, beta, A, g=g)
 
 # CP pre-process: original k, scalar g
 initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
@@ -268,7 +270,7 @@ h, v_new, _ = chunk_gated_delta_rule_fwd_h(
 ### GDN Backward
 
 ```python
-w, u = recompute_w_u_fwd(k, v, beta, A, g=g)
+w, u = chunk_gated_delta_rule_fwd_wy(k, v, beta, A, g=g)
 h, v_new, _ = chunk_gated_delta_rule_fwd_h(k=k, w=w, u=u, g=g, ...)
 dv = chunk_bwd_dv_local(q=q, k=k, g=g, do=do, ...)
 
@@ -310,7 +312,7 @@ h, v_new, _ = chunk_gated_delta_rule_fwd_h(
 
 ```python
 # 1. Recompute WY repr
-w, u, qg, kg = recompute_w_u_fwd(q, k, v, beta, A=Akk, gk=g, ...)
+w, u, qg, kg = chunk_kda_fwd_wy(k=k, v=v, beta=beta, A=Akk, gk=g, q=q, ...)
 # qg = Q ⊙ exp2(γ^r), kg = K ⊙ exp2(γ^{r→C})
 
 # 2. Recompute state
@@ -385,10 +387,10 @@ In CP mode, only the first sequence in the local batch can be a continuation fro
 
 ## Test References
 
-- [`tests/context_parallel/test_cp_conv.py`](../../../tests/context_parallel/test_cp_conv.py)
-- [`tests/context_parallel/test_cp_gdp.py`](../../../tests/context_parallel/test_cp_gdp.py)
-- [`tests/context_parallel/test_cp_kda.py`](../../../tests/context_parallel/test_cp_kda.py)
-- [`tests/context_parallel/test_cp_gdn2.py`](../../../tests/context_parallel/test_cp_gdn2.py)
+- [`tests/cp/test_conv.py`](../../../tests/cp/test_conv.py)
+- [`tests/cp/test_gdp.py`](../../../tests/cp/test_gdp.py)
+- [`tests/cp/test_kda.py`](../../../tests/cp/test_kda.py)
+- [`tests/cp/test_gdn2.py`](../../../tests/cp/test_gdn2.py)
 
 ## Discussion
 

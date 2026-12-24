@@ -27,13 +27,13 @@ from fla.layers.utils import (
     update_layer_cache,
 )
 from fla.modules import RMSNorm, RotaryEmbedding, ShortConvolution
-from fla.modules.layernorm_gated import RMSNormGated
+from fla.modules.norm.layernorm_gated import RMSNormGated
 from fla.ops.gla import chunk_gla, fused_recurrent_gla
 
 if TYPE_CHECKING:
     from transformers.processing_utils import Unpack
 
-    from fla.models.utils import Cache
+    from fla.models.cache_utils import Cache
 
 try:
     from flash_attn import flash_attn_func, flash_attn_varlen_func
@@ -310,10 +310,9 @@ class SlidingWindowSharedKeyAttention(nn.Module):
             seqlen_offset = past_key_values.get_seq_length(layer_idx)
             max_seqlen = q.shape[1] + seqlen_offset
 
-            if attention_mask is not None:
+            if cu_seqlens is None and attention_mask is not None:
                 # to eliminate the offsets of padding tokens
                 seqlen_offset = seqlen_offset + attention_mask.sum(-1) - attention_mask.shape[-1]
-                max_seqlen = q.shape[1] + max(seqlen_offset)
 
         if self.max_position_embeddings is not None:
             max_seqlen = max(max_seqlen, self.max_position_embeddings)
@@ -326,18 +325,28 @@ class SlidingWindowSharedKeyAttention(nn.Module):
                 recurrent_state, conv_state = None, None
 
             cache_has_content = past_key_values.get_seq_length(layer_idx) > 0
+            attn_state = [k.flatten(-2, -1), v.flatten(-2, -1)]
+            last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
+            if cu_seqlens is None and attention_mask is not None and q_len > 1 and cached_attn_state is not None:
+                raise NotImplementedError("We only support either q_len == k_len (prefilling) or q_len == 1 (decoding)")
             k_cached, v_cached = past_key_values.update(
                 recurrent_state=recurrent_state,
                 conv_state=conv_state,
-                attn_state=[k.flatten(-2, -1), v.flatten(-2, -1)],
+                attn_state=attn_state,
                 layer_idx=layer_idx,
                 offset=q_len,
                 cache_kwargs=dict(window_size=self.window_size),
             )['attn_state']
-            if cache_has_content:
-                k, v = k_cached, v_cached
-                k = rearrange(k, '... (h d) -> ... h d', d=self.head_dim)
-                v = rearrange(v, '... (h d) -> ... h d', d=self.head_dim)
+            if self.window_size is not None and q_len > 1 and attention_mask is None and cached_attn_state is not None:
+                k_cached, v_cached = cached_attn_state
+                k = torch.cat([rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim), k], dim=1)
+                v = torch.cat([rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim), v], dim=1)
+                k = k[:, -(self.window_size + q_len - 1):]
+                v = v[:, -(self.window_size + q_len - 1):]
+            elif cached_attn_state is not None:
+                k = rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim)
+                v = rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim)
 
         if flash_attn_func is None:
             raise ImportError("Please install Flash Attention via `pip install flash-attn --no-build-isolation` first")
@@ -345,11 +354,11 @@ class SlidingWindowSharedKeyAttention(nn.Module):
         q, k, v = map(autocast_to_fp16, (q, k, v))
         k = repeat(k, "... h d -> ... (n h) d", n=self.num_heads)
         # Contains at least one padding token in the sequence
-        if attention_mask is not None:
+        if cu_seqlens is None and attention_mask is not None:
             q, (k, v), indices_q, cu_seqlens, max_seq_lens = unpad_input(
                 q=q,
                 states=(k, v),
-                attention_mask=attention_mask[:, -max(self.window_size, q_len):],
+                attention_mask=attention_mask[:, -k.shape[1]:],
                 q_len=q_len,
             )
             cu_seqlens_q, cu_seqlens_k = cu_seqlens
@@ -383,7 +392,4 @@ class SlidingWindowSharedKeyAttention(nn.Module):
         o = o.reshape(batch_size, q_len, -1)
         o = self.o_proj(o.to(dtype=self.o_proj.weight.dtype))
 
-        if not output_attentions:
-            attentions = None
-
-        return o, attentions, past_key_values
+        return o, None, past_key_values

@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.ops.backends import dispatch
+from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import unflatten_program_id
@@ -46,7 +46,7 @@ def chunk_local_cumsum_scalar_kernel(
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_bh, i_t = unflatten_program_id(B * H)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
@@ -58,16 +58,17 @@ def chunk_local_cumsum_scalar_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    o_t = i_t * BT + tl.arange(0, BT)
+    # reverse load/store indices so reverse cumsum reuses the faster forward tl.cumsum path
+    if REVERSE:
+        o_t = i_t * BT + (BT - 1 - tl.arange(0, BT))
+    else:
+        o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     p_s = s + bos*H + i_h + o_t * H
     p_o = o + bos*H + i_h + o_t * H
     # [BT]
     b_s = tl.load(p_s, mask=m_t, other=0.0).to(tl.float32)
-    if REVERSE:
-        b_o = tl.cumsum(b_s, axis=0, reverse=True)
-    else:
-        b_o = tl.cumsum(b_s, axis=0)
+    b_o = tl.cumsum(b_s, axis=0)
     if HAS_SCALE:
         b_o *= scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t)
@@ -104,7 +105,8 @@ def chunk_local_cumsum_vector_kernel(
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
-    i_s, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_s, i_t = unflatten_program_id(tl.cdiv(S, BS))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
@@ -116,17 +118,17 @@ def chunk_local_cumsum_vector_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    o_t = i_t * BT + tl.arange(0, BT)
+    if REVERSE:
+        o_t = i_t * BT + (BT - 1 - tl.arange(0, BT))
+    else:
+        o_t = i_t * BT + tl.arange(0, BT)
     o_s = i_s * BS + tl.arange(0, BS)
     m_s = (o_t[:, None] < T) & (o_s[None, :] < S)
     p_s = s + (bos * H + i_h) * S + o_t[:, None] * (H*S) + o_s[None, :]
     p_o = o + (bos * H + i_h) * S + o_t[:, None] * (H*S) + o_s[None, :]
     # [BT, BS]
     b_s = tl.load(p_s, mask=m_s, other=0.0).to(tl.float32)
-    if REVERSE:
-        b_o = tl.cumsum(b_s, axis=0, reverse=True)
-    else:
-        b_o = tl.cumsum(b_s, axis=0)
+    b_o = tl.cumsum(b_s, axis=0)
     if HAS_SCALE:
         b_o *= scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_s)
@@ -220,7 +222,7 @@ def chunk_global_cumsum_vector_kernel(
     HAS_SCALE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_s, i_nh = unflatten_program_id(X=tl.cdiv(S, BS))
+    i_s, i_nh = unflatten_program_id(tl.cdiv(S, BS))
     i_n, i_h = i_nh // H, i_nh % H
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
@@ -249,11 +251,12 @@ def chunk_global_cumsum_vector_kernel(
         b_z += tl.sum(b_s, 0)
 
 
+@input_guard
 def chunk_local_cumsum_scalar(
     g: torch.Tensor,
     chunk_size: int,
     reverse: bool = False,
-    scale: float = None,
+    scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
@@ -270,12 +273,15 @@ def chunk_local_cumsum_scalar(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    # graph 模式下未覆盖行须为 0：kda_gate_bwd 对输出做全量归约，脏行会污染 dA/dbias
-    g_org, g = g, (torch.zeros_like if use_graph else torch.empty_like)(g, dtype=output_dtype or g.dtype)
-    grid = (NT, B * H)
+    if use_graph:
+        # zero inactive rows: kda_gate_bwd reduces the entire output buffer
+        o = torch.zeros_like(g, dtype=output_dtype or g.dtype)
+    else:
+        o = torch.empty_like(g, dtype=output_dtype or g.dtype)
+    grid = (NT * B * H,)
     chunk_local_cumsum_scalar_kernel[grid](
-        s=g_org,
-        o=g,
+        s=g,
+        o=o,
         scale=scale,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
@@ -286,14 +292,15 @@ def chunk_local_cumsum_scalar(
         REVERSE=reverse,
         USE_GRAPH=use_graph,
     )
-    return g
+    return o
 
 
+@input_guard
 def chunk_local_cumsum_vector(
     g: torch.Tensor,
     chunk_size: int,
     reverse: bool = False,
-    scale: float = None,
+    scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
@@ -311,15 +318,21 @@ def chunk_local_cumsum_vector(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     assert chunk_size == 2**(chunk_size.bit_length()-1), "chunk_size must be a power of 2"
 
-    # graph 模式下未覆盖行须为 0：kda_gate_bwd 对输出做全量归约，脏行会污染 dA/dbias
-    g_org, g = g, (torch.zeros_like if use_graph else torch.empty_like)(g, dtype=output_dtype or g.dtype)
-    def grid(meta): return (triton.cdiv(meta['S'], meta['BS']), NT, B * H)
-    # keep cummulative normalizer in fp32
-    # this kernel is equivalent to
-    # g = g.view(B, H, NT, BT, -1).cumsum(-2).view(B, H, T, -1)
+    if use_graph:
+        # zero inactive rows: kda_gate_bwd reduces the entire output buffer
+        o = torch.zeros_like(g, dtype=output_dtype or g.dtype)
+    else:
+        o = torch.empty_like(g, dtype=output_dtype or g.dtype)
+
+    def grid(meta):
+        return (triton.cdiv(meta['S'], meta['BS']) * NT, B * H)
+
+    # keep cumulative normalizer in fp32
+    # this kernel is equivalent to the following for full dense chunks without scaling or reversal
+    # g.view(B, NT, BT, H, S).cumsum(2, dtype=torch.float32).view(B, T, H, S)
     chunk_local_cumsum_vector_kernel[grid](
-        s=g_org,
-        o=g,
+        s=g,
+        o=o,
         scale=scale,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
@@ -331,7 +344,7 @@ def chunk_local_cumsum_vector(
         REVERSE=reverse,
         USE_GRAPH=use_graph,
     )
-    return g
+    return o
 
 
 @input_guard
@@ -339,7 +352,7 @@ def chunk_global_cumsum_scalar(
     s: torch.Tensor,
     reverse: bool = False,
     cu_seqlens: torch.Tensor | None = None,
-    scale: float = None,
+    scale: float | None = None,
     output_dtype: torch.dtype | None = torch.float,
     **kwargs,
 ) -> torch.Tensor:
@@ -370,7 +383,7 @@ def chunk_global_cumsum_vector(
     s: torch.Tensor,
     reverse: bool = False,
     cu_seqlens: torch.Tensor | None = None,
-    scale: float = None,
+    scale: float | None = None,
     output_dtype: torch.dtype | None = torch.float,
     **kwargs,
 ) -> torch.Tensor:
@@ -400,12 +413,12 @@ def chunk_global_cumsum_vector(
 
 
 @input_guard
-@dispatch('utils')
+@dispatch
 def chunk_global_cumsum(
     s: torch.Tensor,
     reverse: bool = False,
     cu_seqlens: torch.Tensor | None = None,
-    scale: float = None,
+    scale: float | None = None,
     output_dtype: torch.dtype | None = torch.float,
     **kwargs,
 ) -> torch.Tensor:
@@ -439,12 +452,12 @@ def chunk_global_cumsum(
 
 
 @input_guard
-@dispatch('utils')
+@dispatch
 def chunk_local_cumsum(
     g: torch.Tensor,
     chunk_size: int,
     reverse: bool = False,
-    scale: float = None,
+    scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,

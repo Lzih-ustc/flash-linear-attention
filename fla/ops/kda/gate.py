@@ -12,34 +12,33 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from fla.ops.backends import dispatch
+from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
-from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
-from fla.utils import IS_AMD, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, check_shared_mem, input_guard
+from fla.utils import IS_AMD, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
 
-BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BT_LIST_AUTOTUNE = [32, 64, 128]
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if IS_AMD else [4, 8, 16, 32]
 
 
 def naive_kda_gate(
     g: torch.Tensor,
-    A_log: torch.Tensor,
+    A_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """
     Torch reference implementation for KDA gate computation.
 
-    Computes: g = -A_log.exp().unsqueeze(-1) * softplus(g + dt_bias.view(g.shape[-2:]))
+    Computes: g = -A_log.exp().unsqueeze(-1) * softplus(g + dt_bias.view(g.shape[-2:])).
+    When ``A_log`` is ``None``: ``g = -softplus(g + dt_bias)``.
 
     Args:
         g (torch.Tensor):
             Input tensor of shape `[..., H, K]`.
-        A_log (torch.Tensor):
-            Parameter tensor with `H` elements.
+        A_log (torch.Tensor | None):
+            Optional parameter tensor with `H` elements. When ``None``, uses a unit decay scale.
         dt_bias (torch.Tensor | None):
             Optional bias tensor added to `g` before activation, shape `[H * K]`.
 
@@ -51,7 +50,10 @@ def naive_kda_gate(
     if dt_bias is not None:
         g = g + dt_bias.view(H, -1)
 
-    g = (-A_log.view(H, 1).float().exp() * F.softplus(g.float())).to(output_dtype)
+    g = F.softplus(g.float())
+    if A_log is not None:
+        g = A_log.view(H, 1).float().exp() * g
+    g = -g.to(output_dtype)
     return g
 
 
@@ -128,7 +130,7 @@ def kda_gate_fwd_kernel(
     HAS_BETA: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
 ):
-    i_t, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1)
+    i_t, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
 
     b_A = tl.load(A_log + i_h).to(tl.float32) if HAS_A else 1.0
 
@@ -144,7 +146,7 @@ def kda_gate_fwd_kernel(
         o_b = i_h * D + tl.arange(0, BD)
         b_g = b_g + tl.load(dt_bias + o_b, mask=o_b < H * D, other=0.0).to(tl.float32)
     if not USE_LOWER_BOUND:
-        b_yg = -exp(b_A) * softplus(b_g)
+        b_yg = -(exp(b_A) if HAS_A else b_A) * softplus(b_g)
     else:
         b_yg = lower_bound * tl.sigmoid((exp(b_A) if HAS_A else b_A) * b_g)
     tl.store(p_yg, b_yg.to(p_yg.dtype.element_ty), mask=m_g)
@@ -181,6 +183,7 @@ def kda_gate_bwd_kernel(
     dyb,
     dg,
     dA,
+    dbias,
     dbeta,
     lower_bound,
     T,
@@ -193,7 +196,7 @@ def kda_gate_bwd_kernel(
     HAS_BETA: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
 ):
-    i_t, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1)
+    i_t, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
 
     b_A = tl.load(A_log + i_h).to(tl.float32) if HAS_A else 1.0
 
@@ -215,15 +218,17 @@ def kda_gate_bwd_kernel(
 
     # [BT, BD]
     if not USE_LOWER_BOUND:
-        b_A = -exp(b_A)
+        b_A = -(exp(b_A) if HAS_A else b_A)
         b_yg = b_A * softplus(b_g)
         b_dg = b_A * (b_dyg * tl.sigmoid(b_g))
         b_dA = tl.sum(tl.sum(b_dyg * b_yg, 1), 0)
     else:
         b_A = exp(b_A) if HAS_A else b_A
         b_inner = b_A * b_g
-        b_sig = tl.sigmoid(b_inner)
-        b_dsig = b_sig * (1.0 - b_sig)
+        # avoid cancellation in 1 - sigmoid(z) when the bounded gate saturates
+        b_r = tl.exp(-tl.abs(b_inner))
+        b_inv = 1.0 / (1.0 + b_r)
+        b_dsig = b_r * (b_inv * b_inv)
         # Common term: dy * (LB * dsig)
         b_d_inner_term = b_dyg * (lower_bound * b_dsig)
         # dg = d_inner_term * A
@@ -233,6 +238,9 @@ def kda_gate_bwd_kernel(
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_g)
     if HAS_A:
         tl.store(dA + i_t * H + i_h, b_dA)
+    if HAS_BIAS:
+        b_dbias = tl.sum(b_dg, 0)
+        tl.store(dbias + (i_t * H + i_h) * D + o_d, b_dbias, mask=o_d < D)
 
     if HAS_BETA:
         p_b = beta + i_h + o_t * H
@@ -244,7 +252,7 @@ def kda_gate_bwd_kernel(
         tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_t)
 
 
-@dispatch('kda')
+@dispatch
 def kda_gate_fwd(
     g: torch.Tensor,
     A_log: torch.Tensor | None = None,
@@ -276,7 +284,7 @@ def kda_gate_fwd(
     return yg
 
 
-@dispatch('kda')
+@dispatch
 def kda_gate_bwd(
     g: torch.Tensor,
     A_log: torch.Tensor | None = None,
@@ -289,11 +297,11 @@ def kda_gate_bwd(
     BT = 32
     NT = triton.cdiv(T, BT)
 
-    dg = torch.empty_like(g, dtype=torch.float32)
+    dg = torch.empty_like(g)
     dA = g.new_empty(NT, H, dtype=torch.float32) if A_log is not None else None
+    dbias = g.new_empty(NT, H * K, dtype=torch.float32) if dt_bias is not None else None
 
-    grid = (triton.cdiv(T, BT), H)
-    kda_gate_bwd_kernel[grid](
+    kda_gate_bwd_kernel[(NT, H)](
         g=g,
         A_log=A_log,
         dt_bias=dt_bias,
@@ -302,6 +310,7 @@ def kda_gate_bwd(
         dyb=None,
         dg=dg,
         dA=dA,
+        dbias=dbias,
         dbeta=None,
         T=T,
         H=H,
@@ -311,9 +320,8 @@ def kda_gate_bwd(
         lower_bound=lower_bound,
     )
 
-    dg = dg.view_as(g).type_as(g)
     dA = dA.sum(0).view_as(A_log).type_as(A_log) if A_log is not None else None
-    dbias = dg.view(-1, H * K).sum(0).to(dt_bias) if dt_bias is not None else None
+    dbias = dbias.sum(0).to(dt_bias) if dt_bias is not None else None
 
     return dg, dA, dbias
 
@@ -357,7 +365,7 @@ class KDAGateFunction(torch.autograd.Function):
 
 
 @torch.compiler.disable
-@dispatch('kda')
+@dispatch
 def fused_kda_gate(
     g: torch.Tensor,
     A_log: torch.Tensor | None = None,
@@ -370,14 +378,14 @@ def fused_kda_gate(
 
     Computes: g = -A_log.exp().unsqueeze(-1) * softplus(g + dt_bias.view(g.shape[-2:]))
     When ``lower_bound`` is set: g = lower_bound * sigmoid(exp(A_log) * (g + dt_bias)).
-    When ``A_log`` is ``None`` (requires ``lower_bound``): g = lower_bound * sigmoid(g + dt_bias).
+    When ``A_log`` is ``None``, the decay scale is 1, equivalent to ``A_log=0``.
 
     Args:
         g (torch.Tensor):
             Input tensor of shape `[..., H, K]`.
         A_log (torch.Tensor | None):
             Optional parameter tensor with `H` elements.
-            When ``None``, the gate reduces to ``lower_bound * sigmoid(g + dt_bias)`` (requires ``lower_bound``).
+            When ``None``, uses a unit decay scale.
         dt_bias (torch.Tensor | None):
             Optional bias tensor added to `g` before activation, shape `[H * K]`.
 
@@ -385,131 +393,3 @@ def fused_kda_gate(
         Output tensor of shape `[..., H, K]`.
     """
     return KDAGateFunction.apply(g, A_log, dt_bias, lower_bound, output_dtype)
-
-
-@triton.heuristics({
-    "HAS_A": lambda args: args["A_log"] is not None,
-    "HAS_BIAS": lambda args: args["dt_bias"] is not None,
-    'HAS_SCALE': lambda args: args['scale'] is not None,
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-    'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
-})
-@fla_cache_autotune(
-    configs=[
-        triton.Config({'BS': BS}, num_warps=num_warps)
-        for BS in BS_LIST
-        for num_warps in [2, 4, 8]
-    ],
-    key=['H', 'S', 'BT', 'IS_VARLEN', 'REVERSE'],
-    **autotune_cache_kwargs,
-)
-@triton.jit(do_not_specialize=['T'])
-def kda_gate_chunk_cumsum_vector_kernel(
-    s,
-    A_log,
-    dt_bias,
-    o,
-    scale,
-    cu_seqlens,
-    chunk_indices,
-    lower_bound,
-    T,
-    H: tl.constexpr,
-    S: tl.constexpr,
-    BT: tl.constexpr,
-    BS: tl.constexpr,
-    REVERSE: tl.constexpr,
-    HAS_A: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    HAS_SCALE: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-    USE_LOWER_BOUND: tl.constexpr,
-    USE_GRAPH: tl.constexpr = False,
-):
-    i_s, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
-    i_b, i_h = i_bh // H, i_bh % H
-    if IS_VARLEN:
-        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
-        if USE_GRAPH and i_n < 0:
-            return
-        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        T = eos - bos
-    else:
-        bos, eos = i_b * T, i_b * T + T
-
-    o_t = i_t * BT + tl.arange(0, BT)
-    o_s = i_s * BS + tl.arange(0, BS)
-    m_s = (o_t[:, None] < T) & (o_s[None, :] < S)
-    p_s = s + (bos * H + i_h) * S + o_t[:, None] * (H*S) + o_s[None, :]
-    p_o = o + (bos * H + i_h) * S + o_t[:, None] * (H*S) + o_s[None, :]
-    # [BT, BS]
-    b_s = tl.load(p_s, mask=m_s, other=0.0).to(tl.float32)
-
-    # Apply dt_bias if exists
-    if HAS_BIAS:
-        b_bias = tl.load(dt_bias + i_h * S + o_s, mask=o_s < S, other=0.0).to(tl.float32)
-        b_s = b_s + b_bias[None, :]
-
-    b_A = tl.load(A_log + i_h).to(tl.float32) if HAS_A else 1.0
-    if not USE_LOWER_BOUND:
-        # Apply gate: -exp(A_log) * softplus(g + bias)
-        b_gate = -exp(b_A) * softplus(b_s)
-    else:
-        b_gate = lower_bound * tl.sigmoid((exp(b_A) if HAS_A else b_A) * b_s)
-
-    # Apply chunk local cumsum
-    if REVERSE:
-        b_o = tl.cumsum(b_gate, axis=0, reverse=True)
-    else:
-        b_o = tl.cumsum(b_gate, axis=0)
-
-    if HAS_SCALE:
-        b_o *= scale
-    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_s)
-
-
-@input_guard
-@dispatch('kda')
-def kda_gate_chunk_cumsum(
-    g: torch.Tensor,
-    A_log: torch.Tensor | None,
-    chunk_size: int,
-    scale: float = None,
-    dt_bias: torch.Tensor | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    output_dtype: torch.dtype | None = torch.float,
-    chunk_indices: torch.LongTensor | None = None,
-    lower_bound: float | None = None,
-    use_graph: bool = False,
-    **kwargs,
-) -> torch.Tensor:
-    if cu_seqlens is not None:
-        assert g.shape[0] == 1, "Only batch size 1 is supported when cu_seqlens are provided"
-    assert len(g.shape) == 4
-    B, T, H, S = g.shape
-    BT = chunk_size
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    assert chunk_size == 2**(chunk_size.bit_length()-1), "chunk_size must be a power of 2"
-
-    g_org, g = g, torch.empty_like(g, dtype=output_dtype or g.dtype)
-    def grid(meta): return (triton.cdiv(meta['S'], meta['BS']), NT, B * H)
-    kda_gate_chunk_cumsum_vector_kernel[grid](
-        s=g_org,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        o=g,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        lower_bound=lower_bound,
-        T=T,
-        H=H,
-        S=S,
-        BT=BT,
-        REVERSE=False,
-        USE_GRAPH=use_graph,
-    )
-    return g

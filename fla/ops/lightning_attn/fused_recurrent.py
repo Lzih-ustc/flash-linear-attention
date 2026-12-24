@@ -8,8 +8,10 @@
 import torch
 
 from fla.ops.simple_gla.fused_recurrent import fused_recurrent_simple_gla
+from fla.utils import input_guard
 
 
+@input_guard(no_guard_contiguous={'out'})
 def fused_recurrent_lightning_attn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -21,6 +23,7 @@ def fused_recurrent_lightning_attn(
     output_final_state: bool = False,
     reverse: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
     Args:
@@ -48,6 +51,9 @@ def fused_recurrent_lightning_attn(
         cu_seqlens (torch.LongTensor):
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API.
+        out (torch.Tensor, Optional):
+            Contiguous caller buffer of shape `[B, T, H, V]` overwritten in place; returned output takes
+            `out`'s dtype on the common path. Inference-only: raises if inputs require grad under grad mode. Default: `None`.
 
     Returns:
         o (torch.Tensor):
@@ -66,8 +72,8 @@ def fused_recurrent_lightning_attn(
                 f"The number of initial states is expected to be equal to the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
             )
-    H = q.shape[2]
-    g_gamma = -(8 / H * (1 - layer_idx / num_layers)) * q.new_tensor(range(H), dtype=torch.float)
+    H, L = q.shape[2], num_layers
+    g_gamma = -(8 / H * (1 - layer_idx / L)) * torch.arange(H, dtype=torch.float, device=q.device)
     return fused_recurrent_simple_gla(
         q=q,
         k=k,
@@ -78,4 +84,5 @@ def fused_recurrent_lightning_attn(
         output_final_state=output_final_state,
         reverse=reverse,
         cu_seqlens=cu_seqlens,
+        out=out,
     )

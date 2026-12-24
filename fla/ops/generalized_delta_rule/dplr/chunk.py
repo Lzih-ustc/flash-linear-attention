@@ -9,7 +9,7 @@ import warnings
 
 import torch
 
-from fla.ops.backends import dispatch
+from fla.backends import dispatch
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import (
     chunk_gated_delta_rule_bwd_dhu_pre_process,
@@ -96,6 +96,9 @@ def chunk_dplr_fwd(
         chunk_indices=chunk_indices,
         safe_gate=safe_gate,
     )
+    del A_ab
+    if not disable_recompute:
+        del A_ak, ag, A_ab_inv
 
     if cp_context is not None:
         initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
@@ -124,6 +127,9 @@ def chunk_dplr_fwd(
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
     )
+    del u
+    if not disable_recompute:
+        del w, kg, bg, gi, ge
 
     if cp_context is not None:
         initial_state = compress_h0(initial_state, context=cp_context)
@@ -192,9 +198,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
         if cu_seqlens is not None:
             chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
 
-        # chunk_dplr_fwd returns the possibly CP-merged + compressed initial_state;
-        # for CP this is the [1, HV, K, V] state we must save for backward so the
-        # forward recomputation can rebuild the correct per-rank h.
+        # retain the CP boundary states for backward recomputation
         o, final_state, initial_state, cache = chunk_dplr_fwd(
             q=q,
             k=k,
@@ -286,11 +290,8 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
         scale = ctx.scale
         cp_context = ctx.cp_context
 
-        # When CP compressed the saved initial_state to a single [1, HV, K, V] entry
-        # (for the first local sequence only), expand it back to [N_local, HV, K, V]
-        # BEFORE the forward recomputation. Otherwise chunk_dplr_fwd_h indexes past
-        # the buffer for the non-first sequences on this rank and reads garbage.
-        if cp_context is not None and initial_state is not None and initial_state.shape[0] == 1:
+        # restore each part's boundary state to its original local sequence before recomputation
+        if cp_context is not None:
             initial_state = expand_h0(initial_state, context=cp_context)
 
         if not ctx.disable_recompute:
@@ -354,6 +355,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             chunk_indices=ctx.chunk_indices,
         )
+        del A_qb
 
         if cp_context is not None:
             dht, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
@@ -385,6 +387,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             chunk_indices=ctx.chunk_indices,
         )
+        del qg, dv_new_intra
 
         dv = chunk_dplr_bwd_dv(
             A_qk=A_qk,
@@ -413,7 +416,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             scale=scale,
             chunk_indices=ctx.chunk_indices,
         )
-        del v_new
+        del v_new, h, dh, w, kg, bg
 
         dA_ab, dA_ak, dv, dag = chunk_dplr_bwd_wy(
             A_ab_inv=A_ab_inv,
@@ -427,7 +430,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             chunk_indices=ctx.chunk_indices,
         )
-        del A_ak
+        del A_ak, A_ab_inv, ag, dw, dv_new
 
         dq, dk, da, db, dgk = chunk_dplr_bwd_dqk_intra(
             q=q,
@@ -451,6 +454,7 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
             safe_gate=ctx.safe_gate,
             chunk_indices=ctx.chunk_indices,
         )
+        del gi, ge, dA_qk, dA_qb, dA_ak, dA_ab, dgk_last, dqg, dkg, dag, dbg
 
         return (
             dq.to(q), dk.to(k), dv.to(v), da.to(a), db.to(b), dgk.to(gk),
@@ -458,8 +462,8 @@ class ChunkDPLRDeltaRuleFunction(torch.autograd.Function):
         )
 
 
-@dispatch('generalized_delta_rule.dplr')
 @torch.compiler.disable
+@dispatch
 def chunk_dplr_delta_rule(
     q: torch.Tensor,
     k: torch.Tensor,

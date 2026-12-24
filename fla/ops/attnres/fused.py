@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.ops.backends import dispatch
+from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp
 from fla.utils import (
@@ -271,7 +271,7 @@ def attnres_bwd_kernel_dqdw(
     BD: tl.constexpr,
     HAS_ONORM: tl.constexpr,
 ):
-    i_d = tl.program_id(0).to(tl.int32)
+    i_d = tl.program_id(0).to(tl.int64)
 
     # [BD]
     o_d = i_d * BD + tl.arange(0, BD)
@@ -503,7 +503,14 @@ class FusedAttnresFunction(torch.autograd.Function):
         return (dq, dw, dow, None, None, None, None, *dvs)
 
 
-@dispatch("attnres")
+def _flatten_residual(residual: torch.Tensor, D: int) -> torch.Tensor:
+    flat = residual.reshape(-1, D).contiguous()
+    if flat.data_ptr() % 16 != 0:
+        flat = flat.clone(memory_format=torch.contiguous_format)
+    return flat
+
+
+@dispatch
 def fused_attnres(
     query: torch.Tensor,
     residuals: Sequence[torch.Tensor],
@@ -556,7 +563,7 @@ def fused_attnres(
 
     output_shape = residuals[0].shape
     D = output_shape[-1]
-    flat_residuals = tuple(r.reshape(-1, D).contiguous() for r in residuals)
+    flat_residuals = tuple(_flatten_residual(r, D) for r in residuals)
 
     o, p = FusedAttnresFunction.apply(
         query, rms_weight, output_rms_weight, rms_eps, scale, return_weights, checkpoint_level, *flat_residuals,

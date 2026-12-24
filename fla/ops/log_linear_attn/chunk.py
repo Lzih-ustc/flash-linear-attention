@@ -16,8 +16,8 @@ import triton.language as tl
 from einops import reduce
 
 from fla.ops.utils import chunk_local_cumsum
-from fla.ops.utils.op import exp
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.ops.utils.op import exp, unflatten_program_id
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard, maxnreg_kwargs
 
 BLOCK_K = 64
 
@@ -35,7 +35,7 @@ BLOCK_K = 64
         for num_warps in [4]
         for num_stages in [2, 3, 4]
     ],
-    key=["H", "K", "V"],
+    key=["G", "H", "K", "V"],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=["T", "output_T"])
@@ -45,7 +45,6 @@ def chunkwise_fwd_kernel(
     v,
     g,
     level_scales,
-    llut,
     o,
     h0,
     ht,
@@ -56,12 +55,14 @@ def chunkwise_fwd_kernel(
     stride_o_n,
     T,
     output_T,
+    G: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
     L: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
+    BV: tl.constexpr,
     L_IN: tl.constexpr,
     L_OUT: tl.constexpr,
     MIN_LEVEL: tl.constexpr,
@@ -69,14 +70,20 @@ def chunkwise_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
+    SCALE: tl.constexpr,
 ):
     o_i = tl.arange(0, BT)
-    p_llut = llut + o_i[:, None] * BT + o_i[None, :]
-    b_llut = tl.load(p_llut, mask=(o_i[:, None] < BT) & (o_i[None, :] < BT), other=0.0)
-    # parallel over sequences and heads
-    i_k = tl.program_id(0)
-    i_nh = tl.program_id(1).to(tl.int64)
+    # the highest differing bit identifies the common binary interval.
+    b_xor = o_i[:, None] ^ o_i[None, :]
+    b_level = tl.full((BT, BT), 0, tl.int32)
+    n_bits: tl.constexpr = tl.standard._log2(BT)
+    for bit in tl.static_range(n_bits):
+        b_level += (b_xor >= (1 << bit)).to(tl.int32)
+    b_level = tl.where(o_i[:, None] >= o_i[None, :], b_level, 0)
+    # parallel over sequences, heads, and key/value tiles
+    i_k, i_v, i_nh = unflatten_program_id(tl.cdiv(K, BK), tl.cdiv(V, BV))
     i_n, i_h = i_nh // H, i_nh % H
+    i_g = i_h // (H // G)
 
     if IS_VARLEN:
         bos, eos = (
@@ -88,7 +95,7 @@ def chunkwise_fwd_kernel(
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
     o_kk = i_k * BK + tl.arange(0, BK)
-    o_v = tl.arange(0, V)
+    o_v = i_v * BV + tl.arange(0, BV)
     m_kv = (o_kk[:, None] < K) & (o_v[None, :] < V)
 
     # For hierarchical masking
@@ -111,18 +118,18 @@ def chunkwise_fwd_kernel(
     KV_10_CREATED = MIN_LEVEL <= 11 and MAX_LEVEL >= 9
     KV_11_CREATED = MIN_LEVEL <= 12 and MAX_LEVEL >= 10
 
-    kv_0 = tl.zeros([BK, V], dtype=tl.float32)
-    kv_1 = tl.zeros([BK, V], dtype=tl.float32)
-    kv_2 = tl.zeros([BK, V], dtype=tl.float32)
-    kv_3 = tl.zeros([BK, V], dtype=tl.float32)
-    kv_4 = tl.zeros([BK, V], dtype=tl.float32)
-    kv_5 = tl.zeros([BK, V], dtype=tl.float32)
-    kv_6 = tl.zeros([BK, V], dtype=tl.float32)
-    kv_7 = tl.zeros([BK, V], dtype=tl.float32)
-    kv_8 = tl.zeros([BK, V], dtype=tl.float32)
-    kv_9 = tl.zeros([BK, V], dtype=tl.float32)
-    kv_10 = tl.zeros([BK, V], dtype=tl.float32)
-    kv_11 = tl.zeros([BK, V], dtype=tl.float32)
+    kv_0 = tl.zeros([BK, BV], dtype=tl.float32)
+    kv_1 = tl.zeros([BK, BV], dtype=tl.float32)
+    kv_2 = tl.zeros([BK, BV], dtype=tl.float32)
+    kv_3 = tl.zeros([BK, BV], dtype=tl.float32)
+    kv_4 = tl.zeros([BK, BV], dtype=tl.float32)
+    kv_5 = tl.zeros([BK, BV], dtype=tl.float32)
+    kv_6 = tl.zeros([BK, BV], dtype=tl.float32)
+    kv_7 = tl.zeros([BK, BV], dtype=tl.float32)
+    kv_8 = tl.zeros([BK, BV], dtype=tl.float32)
+    kv_9 = tl.zeros([BK, BV], dtype=tl.float32)
+    kv_10 = tl.zeros([BK, BV], dtype=tl.float32)
+    kv_11 = tl.zeros([BK, BV], dtype=tl.float32)
 
     offset = 0  # total number to cached tokens
     first_chunk_index = 0  # next chunk index to compute
@@ -178,8 +185,8 @@ def chunkwise_fwd_kernel(
     NT = tl.cdiv(T, BT)
     output_offset = -1 * (offset % BT)
     for i_t in range(NT):
-        b_h_ptrs = level_scales + ((bos + tl.minimum(i_t * BT + i_idx, T - 1)) * H + i_h) * L + b_llut
-        b_h = tl.load(b_h_ptrs, mask=i_idx >= j_idx)
+        b_h_ptrs = level_scales + ((bos + tl.minimum(i_t * BT + i_idx, T - 1)) * H + i_h) * L + b_level
+        b_h = tl.load(b_h_ptrs, mask=(i_idx >= j_idx) & (i_t * BT + i_idx < T) & (i_t * BT + j_idx < T), other=0.0)
 
         o_t = (i_t * BT).to(tl.int64) + o_i
         o_to = o_t + output_offset
@@ -190,8 +197,8 @@ def chunkwise_fwd_kernel(
         m_tv = m_t[:, None] & (o_v[None, :] < V)
         m_ov = m_to[:, None] & (o_v[None, :] < V)
         p_g = g + bos * H + i_h + o_t * H
-        p_q = q + bos * K + o_t[:, None] * K + o_kk[None, :]
-        p_k = k + bos * K + o_kk[:, None] + o_t[None, :] * K
+        p_q = q + (bos * G + i_g) * K + o_t[:, None] * (G * K) + o_kk[None, :]
+        p_k = k + (bos * G + i_g) * K + o_kk[:, None] + o_t[None, :] * (G * K)
         p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
         if USE_INITIAL_STATE:
             if IS_VARLEN:
@@ -211,9 +218,9 @@ def chunkwise_fwd_kernel(
         b_s = (tl.dot(b_q, b_k) * b_s).to(b_q.dtype) * b_h
 
         b_v = tl.load(p_v, mask=m_tv, other=0.0)
-        b_o = tl.zeros((BT, V), dtype=tl.float32)
+        b_o = tl.zeros((BT, BV), dtype=tl.float32)
         if MIN_LEVEL == 0:
-            b_o = tl.dot(b_s, b_v, b_o)
+            b_o = tl.dot(b_s.to(b_v.dtype), b_v, b_o)
 
         chunk_index = (
             first_chunk_index + i_t
@@ -223,64 +230,64 @@ def chunkwise_fwd_kernel(
             if chunk_index & 1:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_0.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_0.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 1 and MAX_LEVEL >= 1:
             if chunk_index & 2:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 1
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 1) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_1.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_1.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 2 and MAX_LEVEL >= 2:
             if chunk_index & 4:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 2
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 2) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_2.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_2.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 3 and MAX_LEVEL >= 3:
             if chunk_index & 8:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 3
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 3) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_3.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_3.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 4 and MAX_LEVEL >= 4:
             if chunk_index & 16:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 4
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 4) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_4.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_4.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 5 and MAX_LEVEL >= 5:
             if chunk_index & 32:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 5
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 5) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_5.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_5.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 6 and MAX_LEVEL >= 6:
             if chunk_index & 64:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 6
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 6) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_6.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_6.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 7 and MAX_LEVEL >= 7:
             if chunk_index & 128:  # 8192 - 16384
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 7
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 7) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_7.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_7.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 8 and MAX_LEVEL >= 8:
             if chunk_index & 256:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 8
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 8) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_8.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_8.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 9 and MAX_LEVEL >= 9:
             if chunk_index & 512:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 9
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 9) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_9.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_9.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 10 and MAX_LEVEL >= 10:
             if chunk_index & 1024:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 10
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 10) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_10.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_10.to(b_q.dtype)) * tl.exp(b_g)[:, None]
         if MIN_LEVEL <= 11 and MAX_LEVEL >= 11:
             if chunk_index & 2048:
                 p_l = level_scales + (bos * H + i_h) * L + o_t[:, None] * (H * L) + num_intra_levels + 11
                 b_l = tl.load(p_l, mask=m_t[:, None] & ((num_intra_levels + 11) < L), other=0.0)
-                b_o += tl.dot((b_l * b_q), kv_11.to(b_q.dtype)) * tl.exp(b_g)[:, None]
+                b_o += tl.dot((b_l * b_q).to(b_q.dtype), kv_11.to(b_q.dtype)) * tl.exp(b_g)[:, None]
 
-        tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_ov)
+        tl.store(p_o, (b_o * SCALE).to(p_o.dtype.element_ty), mask=m_ov)
 
         if i_t < NT - 1 or T % BT == 0:
             # Only apply the state update if the last chunk is a full chunk.
@@ -343,47 +350,47 @@ def chunkwise_fwd_kernel(
             if MIN_LEVEL <= 1 and MAX_LEVEL >= 0:
                 if check_value & 1:
                     kv_1 += kv_0
-                    kv_0 = tl.zeros([BK, V], dtype=tl.float32)
+                    kv_0 = tl.zeros([BK, BV], dtype=tl.float32)
             if MIN_LEVEL <= 2 and MAX_LEVEL >= 1:
                 if check_value & 2:
                     kv_2 += kv_1
-                    kv_1 = tl.zeros([BK, V], dtype=tl.float32)
+                    kv_1 = tl.zeros([BK, BV], dtype=tl.float32)
             if MIN_LEVEL <= 3 and MAX_LEVEL >= 2:
                 if check_value & 4:
                     kv_3 += kv_2
-                    kv_2 = tl.zeros([BK, V], dtype=tl.float32)
+                    kv_2 = tl.zeros([BK, BV], dtype=tl.float32)
             if MIN_LEVEL <= 4 and MAX_LEVEL >= 3:
                 if check_value & 8:
                     kv_4 += kv_3
-                    kv_3 = tl.zeros([BK, V], dtype=tl.float32)
+                    kv_3 = tl.zeros([BK, BV], dtype=tl.float32)
             if MIN_LEVEL <= 5 and MAX_LEVEL >= 4:
                 if check_value & 16:
                     kv_5 += kv_4
-                    kv_4 = tl.zeros([BK, V], dtype=tl.float32)
+                    kv_4 = tl.zeros([BK, BV], dtype=tl.float32)
             if MIN_LEVEL <= 6 and MAX_LEVEL >= 5:
                 if check_value & 32:
                     kv_6 += kv_5
-                    kv_5 = tl.zeros([BK, V], dtype=tl.float32)
+                    kv_5 = tl.zeros([BK, BV], dtype=tl.float32)
             if MIN_LEVEL <= 7 and MAX_LEVEL >= 6:
                 if check_value & 64:
                     kv_7 += kv_6
-                    kv_6 = tl.zeros([BK, V], dtype=tl.float32)
+                    kv_6 = tl.zeros([BK, BV], dtype=tl.float32)
             if MIN_LEVEL <= 8 and MAX_LEVEL >= 7:
                 if check_value & 128:
                     kv_8 += kv_7
-                    kv_7 = tl.zeros([BK, V], dtype=tl.float32)
+                    kv_7 = tl.zeros([BK, BV], dtype=tl.float32)
             if MIN_LEVEL <= 9 and MAX_LEVEL >= 8:
                 if check_value & 256:
                     kv_9 += kv_8
-                    kv_8 = tl.zeros([BK, V], dtype=tl.float32)
+                    kv_8 = tl.zeros([BK, BV], dtype=tl.float32)
             if MIN_LEVEL <= 10 and MAX_LEVEL >= 9:
                 if check_value & 512:
                     kv_10 += kv_9
-                    kv_9 = tl.zeros([BK, V], dtype=tl.float32)
+                    kv_9 = tl.zeros([BK, BV], dtype=tl.float32)
             if MIN_LEVEL <= 11 and MAX_LEVEL >= 10:
                 if check_value & 1024:
                     kv_11 += kv_10
-                    kv_10 = tl.zeros([BK, V], dtype=tl.float32)
+                    kv_10 = tl.zeros([BK, BV], dtype=tl.float32)
 
     chunk_index = offset // BT + T // BT
 
@@ -425,7 +432,8 @@ def chunkwise_fwd_kernel(
             p_kv = ht + ((i_n * L_OUT + 11) * H + i_h) * K * V + o_kk[:, None] * V + o_v[None, :]
             tl.store(p_kv, kv_11, mask=m_kv)
 
-        tl.store(new_offsets + i_n, (offset // BT) * BT + T)
+        if (i_k == 0 and i_v == 0) and i_h == 0:
+            tl.store(new_offsets + i_n, (offset // BT) * BT + T)
 
 
 @triton.heuristics({
@@ -453,6 +461,7 @@ def copy_input_kernel(
     level_scales_new,
     T,
     input_T,
+    G: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -463,6 +472,7 @@ def copy_input_kernel(
     # parallel over sequences and heads
     i_nh = tl.program_id(0).to(tl.int64)
     i_n, i_h = i_nh // H, i_nh % H
+    i_g = i_h // (H // G)
 
     if IS_VARLEN:
         bos, eos = (
@@ -485,7 +495,8 @@ def copy_input_kernel(
 
     NT = tl.cdiv(T, BT)
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_i = tl.arange(0, BT)
     for i_t in range(NT):
@@ -498,12 +509,12 @@ def copy_input_kernel(
         m_tnk = m_tn[:, None] & (o_k[None, :] < K)
         m_tnv = m_tn[:, None] & (o_v[None, :] < V)
         p_g = g + input_bos * H + i_h + o_t * H
-        p_q = q + input_bos * K + o_t[:, None] * K + o_k[None, :]
-        p_k = k + input_bos * K + o_t[:, None] * K + o_k[None, :]
+        p_q = q + (input_bos * G + i_g) * K + o_t[:, None] * (G * K) + o_k[None, :]
+        p_k = k + (input_bos * G + i_g) * K + o_t[:, None] * (G * K) + o_k[None, :]
         p_v = v + (input_bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
         p_g_new = g_new + bos * H + i_h + o_tn * H
-        p_q_new = q_new + bos * K + o_tn[:, None] * K + o_k[None, :]
-        p_k_new = k_new + bos * K + o_tn[:, None] * K + o_k[None, :]
+        p_q_new = q_new + (bos * G + i_g) * K + o_tn[:, None] * (G * K) + o_k[None, :]
+        p_k_new = k_new + (bos * G + i_g) * K + o_tn[:, None] * (G * K) + o_k[None, :]
         p_v_new = v_new + (bos * H + i_h) * V + o_tn[:, None] * (H * V) + o_v[None, :]
 
         b_g = tl.load(p_g, mask=m_t, other=0.0)
@@ -513,8 +524,8 @@ def copy_input_kernel(
 
         if i_t == 0:
             p_g_prev = g_prev + i_n * BT * H + i_h + o_i * H
-            p_q_prev = q_prev + i_n * BT * K + o_i[:, None] * K + o_k[None, :]
-            p_k_prev = k_prev + i_n * BT * K + o_i[:, None] * K + o_k[None, :]
+            p_q_prev = q_prev + (i_n * BT * G + i_g) * K + o_i[:, None] * (G * K) + o_k[None, :]
+            p_k_prev = k_prev + (i_n * BT * G + i_g) * K + o_i[:, None] * (G * K) + o_k[None, :]
             p_v_prev = v_prev + (i_n * BT * H + i_h) * V + o_i[:, None] * (H * V) + o_v[None, :]
 
             b_g += tl.load(p_g_prev, mask=o_i < BT, other=0.0)
@@ -523,8 +534,8 @@ def copy_input_kernel(
             b_v += tl.load(p_v_prev, mask=(o_i[:, None] < BT) & (o_v[None, :] < V), other=0.0)
 
         tl.store(p_g_new, b_g, mask=m_tn)
-        tl.store(p_q_new, b_q, mask=m_tnk)
-        tl.store(p_k_new, b_k, mask=m_tnk)
+        tl.store(p_q_new, b_q, mask=m_tnk & (i_h % (H // G) == 0))
+        tl.store(p_k_new, b_k, mask=m_tnk & (i_h % (H // G) == 0))
         tl.store(p_v_new, b_v, mask=m_tnv)
 
         for i in range(L):
@@ -557,6 +568,7 @@ def copy_last_chunk_kernel(
     level_scales_prev,
     offsets,
     T,
+    G: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -567,6 +579,7 @@ def copy_last_chunk_kernel(
     # parallel over sequences and heads
     i_nh = tl.program_id(0).to(tl.int64)
     i_n, i_h = i_nh // H, i_nh % H
+    i_g = i_h // (H // G)
 
     if IS_VARLEN:
         bos, eos = (
@@ -579,7 +592,8 @@ def copy_last_chunk_kernel(
 
     seq_offset = (T // BT) * BT
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_i = tl.arange(0, BT)
     o_t = seq_offset.to(tl.int64) + o_i
@@ -589,17 +603,17 @@ def copy_last_chunk_kernel(
     m_ik = (o_i[:, None] < BT) & (o_k[None, :] < K)
     m_iv = (o_i[:, None] < BT) & (o_v[None, :] < V)
     p_g = g + bos * H + i_h + o_t * H
-    p_q = q + bos * K + o_t[:, None] * K + o_k[None, :]
-    p_k = k + bos * K + o_t[:, None] * K + o_k[None, :]
+    p_q = q + (bos * G + i_g) * K + o_t[:, None] * (G * K) + o_k[None, :]
+    p_k = k + (bos * G + i_g) * K + o_t[:, None] * (G * K) + o_k[None, :]
     p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
     p_g_prev = g_prev + i_n * BT * H + i_h + o_i * H
-    p_q_prev = q_prev + i_n * BT * K + o_i[:, None] * K + o_k[None, :]
-    p_k_prev = k_prev + i_n * BT * K + o_i[:, None] * K + o_k[None, :]
+    p_q_prev = q_prev + (i_n * BT * G + i_g) * K + o_i[:, None] * (G * K) + o_k[None, :]
+    p_k_prev = k_prev + (i_n * BT * G + i_g) * K + o_i[:, None] * (G * K) + o_k[None, :]
     p_v_prev = v_prev + (i_n * BT * H + i_h) * V + o_i[:, None] * (H * V) + o_v[None, :]
 
     tl.store(p_g_prev, tl.load(p_g, mask=m_t, other=0.0), mask=o_i < BT)
-    tl.store(p_q_prev, tl.load(p_q, mask=m_tk, other=0.0), mask=m_ik)
-    tl.store(p_k_prev, tl.load(p_k, mask=m_tk, other=0.0), mask=m_ik)
+    tl.store(p_q_prev, tl.load(p_q, mask=m_tk, other=0.0), mask=m_ik & (i_h % (H // G) == 0))
+    tl.store(p_k_prev, tl.load(p_k, mask=m_tk, other=0.0), mask=m_ik & (i_h % (H // G) == 0))
     tl.store(p_v_prev, tl.load(p_v, mask=m_tv, other=0.0), mask=m_iv)
 
     for i in range(L):
@@ -616,11 +630,11 @@ def copy_last_chunk_kernel(
         for num_warps in [4]
         for num_stages in [2, 3, 4]
     ],
-    key=["H", "K", "V"],
+    key=["G", "H", "K", "V"],
     restore_value=["dh", "dg_last"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT"])
 def chunkwise_bwd_kernel_dhg(
     do,
     q,
@@ -632,19 +646,21 @@ def chunkwise_bwd_kernel_dhg(
     ell,
     T,
     cu_seqlens,
+    G: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
     L: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     IS_VARLEN: tl.constexpr,
+    SCALE: tl.constexpr,
 ):
     # parallel over batches and heads
-    i_k = tl.program_id(0)
-    i_nh = tl.program_id(1).to(tl.int64)
+    i_k, i_nh = unflatten_program_id(tl.cdiv(K, BK))
     i_n, i_h = i_nh // H, i_nh % H
+    i_g = i_h // (H // G)
 
     if IS_VARLEN:
         bos, eos = (
@@ -689,14 +705,14 @@ def chunkwise_bwd_kernel_dhg(
         b_dh *= b_g_last
         if i_t & (1 << ell):  # compute this chunk
             p_g = g + bos * H + i_h + o_t * H
-            p_q = q + bos * K + o_kk[:, None] + o_t[None, :] * K
+            p_q = q + (bos * G + i_g) * K + o_kk[:, None] + o_t[None, :] * (G * K)
             p_do = do + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
             p_l = l + (bos * H + i_h) * L + num_intra_levels + ell + o_t * (H * L)
             b_l = tl.load(p_l, mask=m_t, other=0.0)
             b_g = tl.load(p_g, mask=m_t, other=0.0)
             b_q = tl.load(p_q, mask=m_kt, other=0.0)
             b_q = (b_q * (tl.exp(b_g) * b_l)[None, :]).to(b_q.dtype)
-            b_do = tl.load(p_do, mask=m_tv, other=0.0)
+            b_do = (tl.load(p_do, mask=m_tv, other=0.0) * SCALE).to(do.dtype.element_ty)
 
             b_s = tl.dot(b_q, b_do).to(b_q.dtype)
             b_dh += b_s
@@ -705,15 +721,15 @@ def chunkwise_bwd_kernel_dhg(
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
 @triton.autotune(
     configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages, **maxnreg_kwargs)
         for num_warps in [4]
         for num_stages in [2, 3, 4]
     ],
-    key=["H", "K", "V"],
+    key=["G", "H", "K", "V"],
     restore_value=["dq", "dg"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT"])
 def chunkwise_bwd_kernel_hdqgl(
     do,
     q,
@@ -728,17 +744,20 @@ def chunkwise_bwd_kernel_hdqgl(
     ell,
     T,
     cu_seqlens,
+    G: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
     L: tl.constexpr,
     BT: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
+    NUM_INTERVALS: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    SCALE: tl.constexpr,
 ):
-    # parallel over batches and heads
-    i_nh = tl.program_id(0).to(tl.int64)
+    i_interval, i_nh = unflatten_program_id(NUM_INTERVALS)
     i_n, i_h = i_nh // H, i_nh % H
+    i_g = i_h // (H // G)
 
     if IS_VARLEN:
         bos, eos = (
@@ -749,15 +768,22 @@ def chunkwise_bwd_kernel_hdqgl(
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
-    b_h = tl.zeros([V, K], dtype=tl.float32)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    b_h = tl.zeros([V, BK], dtype=tl.float32)
+    chunk_start = i_interval * (2 << ell)
+    chunk_end = tl.minimum(chunk_start + (2 << ell), tl.cdiv(T, BT))
+    # each interval inherits only the preceding reset-and-decay boundary.
+    if chunk_start > 0 and chunk_start < tl.cdiv(T, BT):
+        previous_last = (chunk_start * BT - 1).to(tl.int64)
+        b_h *= tl.exp(tl.load(g + bos * H + previous_last * H + i_h))
 
     num_intra_levels = (tl.log2(float(BT))).to(tl.int32) + 1
 
-    o_k = tl.arange(0, K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_i = tl.arange(0, BT)
     m_vk = (o_v[:, None] < V) & (o_k[None, :] < K)
-    for i_t in range(tl.cdiv(T, BT)):
+    for i_t in range(chunk_start, chunk_end):
         o_t = (i_t * BT).to(tl.int64) + o_i
         m_t = o_t < T
         m_tk = m_t[:, None] & (o_k[None, :] < K)
@@ -765,14 +791,14 @@ def chunkwise_bwd_kernel_hdqgl(
         p_g = g + bos * H + i_h + o_t * H
         if i_t & (1 << ell):  # compute and store derivatives
             p_do = do + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
-            p_q = q + bos * K + o_t[:, None] * K + o_k[None, :]
+            p_q = q + (bos * G + i_g) * K + o_t[:, None] * (G * K) + o_k[None, :]
             p_l = l + (bos * H + i_h) * L + num_intra_levels + ell + o_t * (H * L)
             p_dq = dq + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
             p_dg = dg + bos * H + i_h + o_t * H
             p_dl = dl + (bos * H + i_h) * L + num_intra_levels + ell + o_t * (H * L)
             p_h = h_l + ((i_n * NT + i_t) * H + i_h) * K * V + o_v[:, None] + o_k[None, :] * V
 
-            b_do = tl.load(p_do, mask=m_tv, other=0.0)
+            b_do = (tl.load(p_do, mask=m_tv, other=0.0) * SCALE).to(do.dtype.element_ty)
             b_q = tl.load(p_q, mask=m_tk, other=0.0)
             b_g = tl.load(p_g, mask=m_t, other=0.0)
             b_l = tl.load(p_l, mask=m_t, other=0.0)
@@ -795,13 +821,13 @@ def chunkwise_bwd_kernel_hdqgl(
                 p_dg, b_dg.to(p_dg.dtype.element_ty) + b_dg_old, mask=m_t,
             )
             if ((i_t + 1) & (1 << ell)) == 0:
-                b_h = tl.zeros([V, K], dtype=tl.float32)
+                b_h = tl.zeros([V, BK], dtype=tl.float32)
 
         last_idx = min((i_t + 1) * BT, T) - 1
         b_g_last = tl.load(g + bos * H + last_idx * H + i_h)
         b_h *= tl.exp(b_g_last)
         if (i_t & (1 << ell)) == 0:  # update the state
-            p_k = k + bos * K + o_t[:, None] * K + o_k[None, :]
+            p_k = k + (bos * G + i_g) * K + o_t[:, None] * (G * K) + o_k[None, :]
             p_v = v + (bos * H + i_h) * V + o_v[:, None] + o_t[None, :] * (H * V)
             b_g = tl.load(p_g, mask=m_t, other=0.0)
             b_k = tl.load(p_k, mask=m_tk, other=0.0)
@@ -817,7 +843,7 @@ def chunkwise_bwd_kernel_hdqgl(
         for num_warps in [4]
         for num_stages in [2, 3, 4]
     ],
-    key=["H", "K", "V"],
+    key=["G", "H", "K", "V"],
     restore_value=["dk", "dg", "dg_last"],
     **autotune_cache_kwargs,
 )
@@ -832,6 +858,7 @@ def chunkwise_bwd_kernel_dkg(
     dg,
     cu_seqlens,
     T,
+    G: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -840,8 +867,9 @@ def chunkwise_bwd_kernel_dkg(
     NT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_nh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_t, i_nh = unflatten_program_id(NT)
     i_n, i_h = i_nh // H, i_nh % H
+    i_g = i_h // (H // G)
 
     if IS_VARLEN:
         bos, eos = (
@@ -849,6 +877,8 @@ def chunkwise_bwd_kernel_dkg(
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = (eos - bos).to(tl.int32)
+        if i_t * BT >= T:
+            return
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
@@ -856,14 +886,15 @@ def chunkwise_bwd_kernel_dkg(
     o_t = i_t * BT + o_i
     m_t = o_t < T
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     m_vk = (o_v[:, None] < V) & (o_k[None, :] < K)
     m_tk = m_t[:, None] & (o_k[None, :] < K)
     m_tv = m_t[:, None] & (o_v[None, :] < V)
     p_dh = dh + ((i_n * NT + i_t) * H + i_h) * K * V + o_v[:, None] + o_k[None, :] * V
     p_g = g + bos * H + i_h + o_t * H
-    p_k = k + bos * K + o_t[:, None] * K + o_k[None, :]
+    p_k = k + (bos * G + i_g) * K + o_t[:, None] * (G * K) + o_k[None, :]
     p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
     p_dk = dk + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
     p_dg = dg + bos * H + i_h + o_t * H
@@ -898,7 +929,7 @@ def chunkwise_bwd_kernel_dkg(
         for num_warps in [4]
         for num_stages in [2, 3, 4]
     ],
-    key=["H", "K", "V"],
+    key=["G", "H", "K", "V"],
     restore_value=["dv"],
     **autotune_cache_kwargs,
 )
@@ -910,6 +941,7 @@ def chunkwise_bwd_kernel_dv(
     dv,
     T,
     cu_seqlens,
+    G: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -918,8 +950,9 @@ def chunkwise_bwd_kernel_dv(
     NT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_nh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_t, i_nh = unflatten_program_id(NT)
     i_n, i_h = i_nh // H, i_nh % H
+    i_g = i_h // (H // G)
 
     if IS_VARLEN:
         bos, eos = (
@@ -927,20 +960,23 @@ def chunkwise_bwd_kernel_dv(
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = (eos - bos).to(tl.int32)
+        if i_t * BT >= T:
+            return
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     m_kv = (o_k[:, None] < K) & (o_v[None, :] < V)
     m_tk = m_t[:, None] & (o_k[None, :] < K)
     m_tv = m_t[:, None] & (o_v[None, :] < V)
     p_dh = dh + ((i_n * NT + i_t) * H + i_h) * K * V + o_k[:, None] * V + o_v[None, :]
     p_g = g + bos * H + i_h + o_t * H
-    p_k = k + bos * K + o_t[:, None] * K + o_k[None, :]
+    p_k = k + (bos * G + i_g) * K + o_t[:, None] * (G * K) + o_k[None, :]
     p_dv = dv + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
 
     last_idx = min((i_t + 1) * BT, T) - 1
@@ -953,14 +989,22 @@ def chunkwise_bwd_kernel_dv(
     tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_tv)
 
 
+def _prune_diag_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    # preserve four-warp 16-bit MMA layouts supported by older Triton compilers.
+    num_warps = 8 if args["q"].dtype == torch.float32 else 4
+    return [config for config in configs if config.num_warps == num_warps]
+
+
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
 @triton.autotune(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [4]
+        for num_warps in [4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=["H", "K", "V"],
+    key=["G", "H", "K", "V"],
+    prune_configs_by={"early_config_prune": _prune_diag_configs},
     restore_value=["dl", "dq", "dk", "dv", "dg"],
     **autotune_cache_kwargs,
 )
@@ -972,8 +1016,6 @@ def chunkwise_bwd_kernel_diag(
     v,
     g,
     l,
-    llut,
-    mask,
     dq,
     dk,
     dv,
@@ -981,18 +1023,27 @@ def chunkwise_bwd_kernel_diag(
     dl,
     cu_seqlens,
     T,
+    G: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
     L: tl.constexpr,
     BT: tl.constexpr,
+    NT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    SCALE: tl.constexpr,
 ):
     o_i = tl.arange(0, BT)
-    p_llut = llut + o_i[:, None] * BT + o_i[None, :]
-    b_llut = tl.load(p_llut, mask=(o_i[:, None] < BT) & (o_i[None, :] < BT), other=0.0)
-    i_t, i_nh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    # the highest differing bit identifies the common binary interval.
+    b_xor = o_i[:, None] ^ o_i[None, :]
+    b_level = tl.full((BT, BT), 0, tl.int32)
+    n_bits: tl.constexpr = tl.standard._log2(BT)
+    for bit in tl.static_range(n_bits):
+        b_level += (b_xor >= (1 << bit)).to(tl.int32)
+    b_level = tl.where(o_i[:, None] >= o_i[None, :], b_level, 0)
+    i_t, i_nh = unflatten_program_id(NT)
     i_n, i_h = i_nh // H, i_nh % H
+    i_g = i_h // (H // G)
 
     if IS_VARLEN:
         bos, eos = (
@@ -1000,10 +1051,13 @@ def chunkwise_bwd_kernel_diag(
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = (eos - bos).to(tl.int32)
+        if i_t * BT >= T:
+            return
     else:
         bos, eos = (i_n * T).to(tl.int64), (i_n * T + T).to(tl.int64)
 
-    o_k = tl.arange(0, K)
+    BK: tl.constexpr = triton.next_power_of_2(K)
+    o_k = tl.arange(0, BK)
     o_v = tl.arange(0, V)
     o_t = i_t * BT + o_i
     m_t = o_t < T
@@ -1014,12 +1068,12 @@ def chunkwise_bwd_kernel_diag(
     i_idx = o_i[:, None]  # BT x 1
     j_idx = o_i[None, :]  # 1 x BT
 
-    b_h_ptrs = l + ((bos + tl.minimum(i_t * BT + i_idx, T - 1)) * H + i_h) * L + b_llut
-    b_h = tl.load(b_h_ptrs, mask=i_idx >= j_idx)
+    b_h_ptrs = l + ((bos + tl.minimum(i_t * BT + i_idx, T - 1)) * H + i_h) * L + b_level
+    b_h = tl.load(b_h_ptrs, mask=(i_idx >= j_idx) & (i_t * BT + i_idx < T) & (i_t * BT + j_idx < T), other=0.0)
 
     p_g = g + bos * H + i_h + o_t * H
-    p_q = q + bos * K + o_k[:, None] + o_t[None, :] * K
-    p_k = k + bos * K + o_t[:, None] * K + o_k[None, :]
+    p_q = q + (bos * G + i_g) * K + o_k[:, None] + o_t[None, :] * (G * K)
+    p_k = k + (bos * G + i_g) * K + o_t[:, None] * (G * K) + o_k[None, :]
     p_v = v + (bos * H + i_h) * V + o_v[:, None] + o_t[None, :] * (H * V)
     p_do = do + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
     p_dg = dg + bos * H + i_h + o_t * H
@@ -1031,7 +1085,7 @@ def chunkwise_bwd_kernel_diag(
     b_q = tl.load(p_q, mask=m_kt, other=0.0)
     b_k = tl.load(p_k, mask=m_tk, other=0.0)
     b_v = tl.load(p_v, mask=m_vt, other=0.0)
-    b_do = tl.load(p_do, mask=m_tv, other=0.0)
+    b_do = (tl.load(p_do, mask=m_tv, other=0.0) * SCALE).to(do.dtype.element_ty)
     b_dq = tl.load(p_dq, mask=m_tk, other=0.0)
     b_dk = tl.load(p_dk, mask=m_tk, other=0.0)
     b_dv = tl.load(p_dv, mask=m_tv, other=0.0)
@@ -1058,49 +1112,12 @@ def chunkwise_bwd_kernel_diag(
     num_intra_levels = (tl.log2(float(BT))).to(tl.int32) + 1
 
     for i in range(num_intra_levels):
-        p_mask = mask + i * (BT * BT) + o_i[:, None] * BT + o_i[None, :]
-        b_mask = tl.load(p_mask, mask=(o_i[:, None] < BT) & (o_i[None, :] < BT), other=0.0)
-        dl_i = tl.sum(tl.where(b_mask == 1, b_dl, 0), axis=1)
+        b_xor = i_idx ^ j_idx
+        upper = 1 << i
+        b_mask = (i_idx >= j_idx) & (b_xor >= (upper >> 1)) & (b_xor < upper)
+        dl_i = tl.sum(tl.where(b_mask, b_dl, 0), axis=1)
         p_dl_i = dl + (bos * H + i_h) * L + i + o_t * (H * L)
-        tl.store(p_dl_i, dl_i, mask=m_t)
-
-
-def construct_binary_level_mask(level, T):
-    if level == 0:
-        return torch.diag(torch.ones(T, dtype=torch.bool))
-
-    indices = torch.cartesian_prod(torch.arange(T), torch.arange(T))
-
-    mask = torch.where(
-        torch.logical_and(
-            torch.logical_and(
-                indices[:, 0] % (1 << level) >= (1 << (level - 1)),
-                indices[:, 1] + (1 << (level - 1))
-                >= indices[:, 0] - (indices[:, 0] % (1 << (level - 1))),
-            ),
-            indices[:, 1] < indices[:, 0] - (indices[:, 0] % (1 << (level - 1))),
-        ).view(T, T),
-        1,
-        0,
-    )
-
-    return mask
-
-
-def level_lut(BT, device):
-    lut = torch.zeros((BT, BT), dtype=torch.int32, device=device)
-    for level in range(1, ceil_log(BT, 2) + 1):
-        mask = construct_binary_level_mask(level, BT).to(device)
-        lut = torch.where(mask.to(torch.bool), level, lut)
-    return lut
-
-
-def masks(BT, device):
-    masks = []
-    for level in range(0, ceil_log(BT, 2) + 1):
-        mask = construct_binary_level_mask(level, BT).to(device).to(torch.int32)
-        masks.append(mask)
-    return torch.stack(masks)
+        tl.store(p_dl_i, dl_i, mask=m_t & (i < L))
 
 
 def ceil_div(x: int, y: int) -> int:
@@ -1137,13 +1154,14 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         initial_state,
         output_final_state,
         cu_seqlens,
+        scale,
     ):
         B, T, G, K = k.shape
         _, _, H, V = v.shape
         _, _, _, L = level_scales.shape
 
-        if G != 1:
-            raise ValueError("Group dimension must be 1.")
+        if H % G != 0:
+            raise ValueError("The number of value heads must be divisible by the number of query/key heads.")
 
         if not math.log2(V).is_integer():
             raise ValueError(
@@ -1165,32 +1183,20 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         original_T = T
 
         if cu_seqlens is None:
-            NT = ceil_div(T + (torch.max(offsets) if offsets is not None else 0), BT)
-            MAX_LEVEL = ceil_log(NT, 2) - 1
+            max_sequence_length = T + (offsets.max().item() if offsets is not None else 0)
         else:
-            NT = max(
-                [
-                    ceil_div(
-                        cu_seqlens[i + 1]
-                        - cu_seqlens[i]
-                        + (offsets[i] if offsets is not None else 0),
-                        BT,
-                    )
-                    for i in range(len(cu_seqlens) - 1)
-                ],
-            )
-            MAX_LEVEL = ceil_log(NT, 2) - 1
+            if len(cu_seqlens) <= 1:
+                raise ValueError("cu_seqlens must contain at least two entries")
+            sequence_lengths = torch.diff(cu_seqlens)
+            if offsets is not None:
+                sequence_lengths = sequence_lengths + offsets
+            max_sequence_length = sequence_lengths.max().item()
             B = len(cu_seqlens) - 1
+        NT = ceil_div(max_sequence_length, BT)
+        MAX_LEVEL = ceil_log(NT, 2) - 1
 
         # Exact powers of two need one more level in the serialized state than in the current outputs.
         if output_final_state:
-            if cu_seqlens is None:
-                max_sequence_length = T + (offsets.max().item() if offsets is not None else 0)
-            else:
-                sequence_lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
-                if offsets is not None:
-                    sequence_lengths = [length + offset for length, offset in zip(sequence_lengths, offsets.tolist())]
-                max_sequence_length = max(sequence_lengths)
             completed_chunks = max_sequence_length // BT
             if completed_chunks > 0:
                 MAX_LEVEL = max(MAX_LEVEL, math.floor(math.log2(completed_chunks)))
@@ -1239,6 +1245,7 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
                 offsets=offsets,
                 T=T,
                 input_T=original_T,
+                G=G,
                 H=H,
                 K=K,
                 V=V,
@@ -1264,12 +1271,10 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         g = chunk_local_cumsum(g, chunk_size=BT, cu_seqlens=cu_seqlens)
 
         def grid(meta):
-            return (triton.cdiv(K, meta["BK"]), B * H)
+            return (triton.cdiv(K, meta["BK"]) * triton.cdiv(V, meta["BV"]) * B * H,)
 
         l_in = h0.shape[1] if initial_state is not None else None
         l_out = ht.shape[1] if output_final_state else None
-
-        ctx.llut = level_lut(BT, v.device)
 
         chunkwise_fwd_kernel[grid](
             q=q,
@@ -1277,7 +1282,6 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
             v=v,
             g=g,
             level_scales=level_scales,
-            llut=ctx.llut,
             o=o,
             h0=h0,
             ht=ht,
@@ -1288,19 +1292,24 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
             stride_o_n=o.stride(0),
             T=T,
             output_T=original_T,
+            G=G,
             H=H,
             K=K,
             V=V,
             L=L,
             BT=BT,
+            BV=V if MAX_LEVEL < 0 else min(V, 32),
             L_IN=l_in,
             L_OUT=l_out,
             MIN_LEVEL=0,
             MAX_LEVEL=MAX_LEVEL,
+            SCALE=scale,
         )
 
         ctx.save_for_backward(q, k, v, g, level_scales, initial_state, cu_seqlens)
         ctx.chunk_size = BT
+        ctx.max_num_chunks = NT
+        ctx.scale = scale
 
         if output_final_state:
             q_prev = torch.zeros((B, BT, G, K), dtype=q.dtype, device=q.device)
@@ -1323,6 +1332,7 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
                 level_scales_prev=level_scales_prev,
                 offsets=new_offsets,
                 T=T,
+                G=G,
                 H=H,
                 K=K,
                 V=V,
@@ -1352,8 +1362,7 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
 
         q, k, v, g, level_scales, initial_state, cu_seqlens = ctx.saved_tensors
         chunk_size = ctx.chunk_size
-        llut = ctx.llut
-        mask = masks(chunk_size, v.device)
+        scale = ctx.scale
 
         if initial_state is not None:
             raise NotImplementedError(
@@ -1361,19 +1370,10 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
             )
 
         B, T, G, K = k.shape
-        assert G == 1, "Multi-head attention is not supported"
         _, _, H, V = v.shape
         _, _, _, L = level_scales.shape
         BT = chunk_size
-        if cu_seqlens is not None:
-            NT = max(
-                [
-                    ceil_div(cu_seqlens[i + 1] - cu_seqlens[i], BT)
-                    for i in range(len(cu_seqlens) - 1)
-                ],
-            )
-        else:
-            NT = ceil_div(T, BT)
+        NT = ctx.max_num_chunks
 
         if cu_seqlens is not None:
             B = len(cu_seqlens) - 1
@@ -1388,16 +1388,15 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
         dg_last = torch.zeros((B, NT, H), dtype=torch.float, device=v.device)
         do = do.to(v.dtype)
 
-        grid = (B * H,)
-
         def grid_f(meta):
-            return (triton.cdiv(K, meta["BK"]), B * H)
+            return (triton.cdiv(K, meta["BK"]) * B * H,)
 
-        grid_t = (NT, B * H)
+        grid_t = (NT * B * H,)
 
         num_inter_chunk_levels = ceil_log(NT, 2)
         for ell in range(num_inter_chunk_levels - 1, -1, -1):
-            chunkwise_bwd_kernel_hdqgl[grid](
+            num_intervals = triton.cdiv(NT, 2 << ell)
+            chunkwise_bwd_kernel_hdqgl[(num_intervals * B * H,)](
                 do=do,
                 q=q,
                 k=k,
@@ -1411,12 +1410,15 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
                 cu_seqlens=cu_seqlens,
                 ell=ell,
                 T=T,
+                G=G,
                 H=H,
                 K=K,
                 V=V,
                 L=L,
                 BT=BT,
                 NT=NT,
+                NUM_INTERVALS=num_intervals,
+                SCALE=scale,
             )
             chunkwise_bwd_kernel_dhg[grid_f](
                 do=do,
@@ -1429,12 +1431,14 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
                 cu_seqlens=cu_seqlens,
                 ell=ell,
                 T=T,
+                G=G,
                 H=H,
                 K=K,
                 V=V,
                 L=L,
                 BT=BT,
                 NT=NT,
+                SCALE=scale,
             )
 
         chunkwise_bwd_kernel_dkg[grid_t](
@@ -1447,6 +1451,7 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
             dg=dg,
             cu_seqlens=cu_seqlens,
             T=T,
+            G=G,
             H=H,
             K=K,
             V=V,
@@ -1462,6 +1467,7 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
             dv=dv,
             cu_seqlens=cu_seqlens,
             T=T,
+            G=G,
             H=H,
             K=K,
             V=V,
@@ -1477,8 +1483,6 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
             v=v,
             g=g,
             l=level_scales,
-            llut=llut,
-            mask=mask,
             dq=dq,
             dk=dk,
             dv=dv,
@@ -1486,18 +1490,21 @@ class ChunkLogLinearAttentionFunction(torch.autograd.Function):
             dl=dl,
             cu_seqlens=cu_seqlens,
             T=T,
+            G=G,
             H=H,
             K=K,
             V=V,
             L=L,
             BT=BT,
+            NT=NT,
+            SCALE=scale,
         )
 
         dg = chunk_local_cumsum(dg, chunk_size=chunk_size, reverse=True, cu_seqlens=cu_seqlens).to(g.dtype)
 
         dq = reduce(dq, "b t (g h) k -> b t g k", "sum", g=G, h=H // G)
         dk = reduce(dk, "b t (g h) k -> b t g k", "sum", g=G, h=H // G)
-        return dq, dk, dv, dg, dl, None, None, None
+        return dq, dk, dv, dg, dl, None, None, None, None
 
 
 @torch.compiler.disable
@@ -1510,13 +1517,14 @@ def chunk_log_linear_attn(
     initial_state: LogLinearAttentionState | None = None,
     output_final_state: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    scale: float | None = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
     Args:
         q (torch.Tensor):
-            queries of shape `[B, T, H, K]`.
+            queries of shape `[B, T, G, K]`. The number of value heads H must be divisible by G.
         k (torch.Tensor):
-            keys of shape `[B, T, H, K]`.
+            keys of shape `[B, T, G, K]`. Each query/key head is shared by H/G consecutive value heads.
         v (torch.Tensor):
             values of shape `[B, T, H, V]`.
         g (torch.Tensor):
@@ -1532,6 +1540,8 @@ def chunk_log_linear_attn(
         cu_seqlens (torch.LongTensor):
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API.
+        scale (float, Optional):
+            Attention score scale. Default: 1.0. Pass `None` to use `K ** -0.5`.
 
     Returns:
         o (torch.Tensor):
@@ -1547,6 +1557,9 @@ def chunk_log_linear_attn(
                 f"Please flatten variable-length inputs before processing.",
             )
 
+    if scale is None:
+        scale = q.shape[-1] ** -0.5
+
     o, final_state = ChunkLogLinearAttentionFunction.apply(
         q,
         k,
@@ -1556,5 +1569,6 @@ def chunk_log_linear_attn(
         initial_state,
         output_final_state,
         cu_seqlens,
+        scale,
     )
     return o, final_state

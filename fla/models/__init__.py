@@ -9,6 +9,7 @@ from fla.models.abc import ABCConfig, ABCForCausalLM, ABCModel
 from fla.models.bitnet import BitNetConfig, BitNetForCausalLM, BitNetModel
 from fla.models.cat import CATConfig, CATForCausalLM, CATModel
 from fla.models.comba import CombaConfig, CombaForCausalLM, CombaModel
+from fla.models.cyfa import CyclicFlowAttentionConfig, CyclicFlowAttentionForCausalLM, CyclicFlowAttentionModel
 from fla.models.delta_net import DeltaNetConfig, DeltaNetForCausalLM, DeltaNetModel
 from fla.models.deltaformer import DeltaFormerConfig, DeltaFormerForCausalLM, DeltaFormerModel
 from fla.models.forgetting_transformer import (
@@ -18,10 +19,13 @@ from fla.models.forgetting_transformer import (
 )
 from fla.models.gated_deltanet import GatedDeltaNetConfig, GatedDeltaNetForCausalLM, GatedDeltaNetModel
 from fla.models.gated_deltaproduct import GatedDeltaProductConfig, GatedDeltaProductForCausalLM, GatedDeltaProductModel
+from fla.models.gka import GKAConfig, GKAForCausalLM, GKAModel
 from fla.models.gla import GLAConfig, GLAForCausalLM, GLAModel
 from fla.models.gsa import GSAConfig, GSAForCausalLM, GSAModel
+from fla.models.gsa2 import GSA2Config, GSA2ForCausalLM, GSA2Model
 from fla.models.hgrn import HGRNConfig, HGRNForCausalLM, HGRNModel
 from fla.models.hgrn2 import HGRN2Config, HGRN2ForCausalLM, HGRN2Model
+from fla.models.iso_kdn import IsoKDNConfig, IsoKDNForCausalLM, IsoKDNModel
 from fla.models.kda import KDAConfig, KDAForCausalLM, KDAModel
 from fla.models.lightnet import LightNetConfig, LightNetForCausalLM, LightNetModel
 from fla.models.linear_attn import LinearAttentionConfig, LinearAttentionForCausalLM, LinearAttentionModel
@@ -29,6 +33,7 @@ from fla.models.log_linear_mamba2 import LogLinearMamba2Config, LogLinearMamba2F
 from fla.models.mamba import MambaConfig, MambaForCausalLM, MambaModel
 from fla.models.mamba2 import Mamba2Config, Mamba2ForCausalLM, Mamba2Model
 from fla.models.mamba3 import Mamba3Config, Mamba3ForCausalLM, Mamba3Model
+from fla.models.memory_attn import MemoryAttnConfig, MemoryAttnForCausalLM, MemoryAttnModel
 from fla.models.mesa_net import MesaNetConfig, MesaNetForCausalLM, MesaNetModel
 from fla.models.mla import MLAConfig, MLAForCausalLM, MLAModel
 from fla.models.moba import MoBAConfig, MoBAForCausalLM, MoBAModel
@@ -52,6 +57,11 @@ from fla.models.rodimus import RodimusConfig, RodimusForCausalLM, RodimusModel
 from fla.models.rwkv6 import RWKV6Config, RWKV6ForCausalLM, RWKV6Model
 from fla.models.rwkv7 import RWKV7Config, RWKV7ForCausalLM, RWKV7Model
 from fla.models.samba import SambaConfig, SambaForCausalLM, SambaModel
+from fla.models.stickbreaking_attn import (
+    StickBreakingAttentionConfig,
+    StickBreakingAttentionForCausalLM,
+    StickBreakingAttentionModel,
+)
 from fla.models.transformer import TransformerConfig, TransformerForCausalLM, TransformerModel
 from fla.models.wall_transformer import WallTransformerConfig, WallTransformerForCausalLM, WallTransformerModel
 from fla.models.yoco import YOCOConfig, YOCOForCausalLM, YOCOModel
@@ -69,6 +79,9 @@ __all__ = [
     'CombaConfig',
     'CombaForCausalLM',
     'CombaModel',
+    'CyclicFlowAttentionConfig',
+    'CyclicFlowAttentionForCausalLM',
+    'CyclicFlowAttentionModel',
     'DeltaFormerConfig',
     'DeltaFormerForCausalLM',
     'DeltaFormerModel',
@@ -78,9 +91,15 @@ __all__ = [
     'ForgettingTransformerConfig',
     'ForgettingTransformerForCausalLM',
     'ForgettingTransformerModel',
+    'GKAConfig',
+    'GKAForCausalLM',
+    'GKAModel',
     'GLAConfig',
     'GLAForCausalLM',
     'GLAModel',
+    'GSA2Config',
+    'GSA2ForCausalLM',
+    'GSA2Model',
     'GSAConfig',
     'GSAForCausalLM',
     'GSAModel',
@@ -96,6 +115,9 @@ __all__ = [
     'HGRNConfig',
     'HGRNForCausalLM',
     'HGRNModel',
+    'IsoKDNConfig',
+    'IsoKDNForCausalLM',
+    'IsoKDNModel',
     'KDAConfig',
     'KDAForCausalLM',
     'KDAModel',
@@ -120,6 +142,9 @@ __all__ = [
     'MambaConfig',
     'MambaForCausalLM',
     'MambaModel',
+    'MemoryAttnConfig',
+    'MemoryAttnForCausalLM',
+    'MemoryAttnModel',
     'MesaNetConfig',
     'MesaNetForCausalLM',
     'MesaNetModel',
@@ -162,6 +187,9 @@ __all__ = [
     'SambaConfig',
     'SambaForCausalLM',
     'SambaModel',
+    'StickBreakingAttentionConfig',
+    'StickBreakingAttentionForCausalLM',
+    'StickBreakingAttentionModel',
     'TransformerConfig',
     'TransformerForCausalLM',
     'TransformerModel',

@@ -8,14 +8,13 @@
 import pytest
 import torch
 
-from fla.models import RWKV6Config
+from fla.models import RWKV6Config, RWKV6Model
+from fla.utils import assert_close, device
 
-from .test_modeling_base import run_test_generation, run_test_model_forward_backward
+from .utils import check_forward, check_generation
 
 
-# ===================================================================================
-# Test for Modeling (Forward/Backward Pass)
-# ===================================================================================
+@pytest.mark.parametrize('varlen', [False, True], ids=['dense', 'varlen'])
 @pytest.mark.parametrize(
     ['L', 'B', 'T', 'H', 'D', 'use_l2warp', 'dtype'],
     [
@@ -35,13 +34,11 @@ def test_modeling(
     D: int,
     use_l2warp: bool,
     dtype: torch.dtype,
+    varlen: bool,
 ):
-    run_test_model_forward_backward(L, B, T, H, D, RWKV6Config, use_l2warp=use_l2warp, dtype=dtype)
+    check_forward(L, B, T, H, D, RWKV6Config, use_l2warp=use_l2warp, dtype=dtype, varlen=varlen)
 
 
-# ===================================================================================
-# Test for Generation
-# ===================================================================================
 @pytest.mark.parametrize(
     ['L', 'B', 'T', 'H', 'D', 'dtype'],
     [
@@ -59,4 +56,28 @@ def test_generation(
     D: int,
     dtype: torch.dtype,
 ):
-    run_test_generation(L, B, T, H, D, RWKV6Config, dtype)
+    check_generation(L, B, T, H, D, RWKV6Config, dtype)
+
+
+@pytest.mark.parametrize('batch_size', [1, 2], ids=['single', 'batched'])
+@torch.inference_mode()
+def test_rwkv6_prefill_cache_storage(batch_size: int):
+    torch.manual_seed(42)
+    config = RWKV6Config(hidden_size=256, num_heads=4, num_hidden_layers=1, vocab_size=1024)
+    model = RWKV6Model(config).to(device=device, dtype=torch.float16).eval()
+    # Make both branches sensitive to the cached token even at initialization.
+    model.layers[0].attn.x_bias.fill_(0.5)
+    model.layers[0].ffn.key.mu.fill_(0.5)
+    input_ids = torch.randint(config.vocab_size, (batch_size, 129), device=device)
+    cache = model(input_ids=input_ids[:, :-1], use_cache=True, return_dict=True).past_key_values
+    assert cache.get_seq_length() == 128
+    for name in ('conv_state', 'ffn_state'):
+        state = cache[0][name]
+        assert state.shape == (batch_size, config.hidden_size)
+        assert state.untyped_storage().nbytes() == state.numel() * state.element_size()
+
+    out = model(input_ids=input_ids[:, -1:], past_key_values=cache, use_cache=True, return_dict=True)
+    assert out.past_key_values.get_seq_length() == 129
+    assert torch.isfinite(out.last_hidden_state).all()
+    ref = model(input_ids=input_ids, use_cache=False, return_dict=True).last_hidden_state[:, -1:]
+    assert_close('decode', ref.float(), out.last_hidden_state.float(), 2e-3)

@@ -61,7 +61,7 @@ def chunk_generalized_iplr_delta_rule_fwd_kernel_h(
     STORE_FINAL_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_k, i_v, i_nh = unflatten_program_id(X=tl.cdiv(K, BK), Y=tl.cdiv(V, BV))
+    i_k, i_v, i_nh = unflatten_program_id(tl.cdiv(K, BK), tl.cdiv(V, BV))
     i_n, i_h = i_nh // H, i_nh % H
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
@@ -149,7 +149,8 @@ def chunk_generalized_iplr_delta_rule_fwd_kernel_o(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
 
     if IS_VARLEN:
@@ -215,7 +216,7 @@ def chunk_generalized_iplr_delta_rule_fwd_kernel_o(
     p_o = o + o_t[:, None] * stride_vo + o_v[None, :]
     b_v = tl.load(p_v, mask=m_v, other=0.0)
     b_u = tl.load(p_u, mask=m_v, other=0.0)
-    b_o = (b_o + tl.dot(b_Aqk.to(b_v.dtype), b_v) + tl.dot(b_Aqb.to(b_u.dtype), b_u)) * scale
+    b_o = b_o * scale + tl.dot((b_Aqk * scale).to(b_v.dtype), b_v) + tl.dot((b_Aqb * scale).to(b_u.dtype), b_u)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_v)
 
 
@@ -242,11 +243,7 @@ def chunk_generalized_iplr_delta_rule_fwd_o(
 
     o = torch.empty_like(v)
 
-    def grid(meta): return (
-        triton.cdiv(V, meta['BV']),
-        NT,
-        B * H,
-    )
+    def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * H)
     chunk_generalized_iplr_delta_rule_fwd_kernel_o[grid](
         q=q,
         k=k,

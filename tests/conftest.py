@@ -8,16 +8,30 @@
 import os
 
 _worker = os.environ.get("PYTEST_XDIST_WORKER")
+_npu_xdist_rank = None
 if os.environ.get("FLA_NPU_XDIST") == "1" and _worker and _worker.startswith("gw"):
-    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = _worker[2:]
+    _npu_xdist_rank = int(_worker[2:])
 
 import inspect
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import torch
 
-from fla.utils import device_torch_lib
+from fla.utils import IS_NPU, device_torch_lib
+
+if IS_NPU and _npu_xdist_rank is not None:
+    device_count = device_torch_lib.device_count()
+    if device_count > 0:
+        # Honor ASCEND_RT_VISIBLE_DEVICES when set; otherwise this selects
+        # the first x visible devices for pytest -n x.
+        device_id = _npu_xdist_rank % device_count
+        device_torch_lib.set_device(device_id)
+        print(f"[FLA NPU xdist] {_worker} bound to NPU {device_id}")
 
 try:
     from torch.compiler import is_compiling
@@ -33,6 +47,41 @@ except ImportError:
 _ORIGINAL_EMPTY = torch.empty
 _ORIGINAL_EMPTY_LIKE = torch.empty_like
 _ORIGINAL_NEW_EMPTY = torch.Tensor.new_empty
+
+
+@pytest.fixture
+def check_ascend_dot_flags(monkeypatch):
+    from fla.ops.common.backends.triton_ascend import chunk_h
+
+    launch = chunk_h.launch_grid_chunked
+    observed = set()
+
+    def record(kernel, grid, *, kernel_kwargs, **kwargs):
+        observed.add((kernel, kernel_kwargs['MANUAL_DOT'], kernel_kwargs['USE_SAFE_DOT']))
+        return launch(kernel, grid, kernel_kwargs=kernel_kwargs, **kwargs)
+
+    monkeypatch.setattr(chunk_h, 'launch_grid_chunked', record)
+
+    def check(expected):
+        assert observed == {(chunk_h.chunk_h_fwd_kernel, *expected), (chunk_h.chunk_h_bwd_kernel, *expected)}
+
+    return check
+
+
+@pytest.fixture
+def run_python():
+    def run(source, **env):
+        result = subprocess.run(
+            [sys.executable, '-c', textwrap.dedent(source)],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    return run
 
 
 def _is_called_from_fla():
@@ -134,9 +183,10 @@ def _guarded_new_empty(self, *args, **kwargs):
 
 @pytest.fixture(scope="function", autouse=True)
 def poison_torch_memory(request):
-    # Only apply the guard to ops and modules tests
+    # guard operator/module tests and the CP tests moved from them
     path = str(request.node.fspath)
-    if 'tests/ops/' not in path and 'tests/modules/' not in path:
+    cp_poisoned = any(path.endswith(f'tests/cp/{name}') for name in ('test_intracard.py', 'test_graph.py'))
+    if 'tests/ops/' not in path and 'tests/modules/' not in path and not cp_poisoned:
         yield
         return
 
@@ -144,5 +194,5 @@ def poison_torch_memory(request):
             patch('torch.empty_like', new=_guarded_empty_like), \
             patch('torch.Tensor.new_empty', new=_guarded_new_empty):
         yield
-        if hasattr(device_torch_lib, 'synchronize'):
+        if hasattr(device_torch_lib, 'synchronize') and device_torch_lib.is_available():
             device_torch_lib.synchronize()

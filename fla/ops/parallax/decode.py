@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.parallax.parallel import _block_size
 from fla.ops.utils.op import exp2
 
@@ -42,7 +43,7 @@ def parallax_decode_kernel(
     sliding window and to ``[cache_start, Skv)`` when set. One program owns a
     ``BT``-row query block; see ``naive_parallax`` for the output formula.
     """
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     NT = tl.cdiv(Sq, BT)
     i_t, i_bh = (pid % NT).to(tl.int64), (pid // NT).to(tl.int64)
     i_b, i_hq = i_bh // HQ, i_bh % HQ
@@ -51,7 +52,7 @@ def parallax_decode_kernel(
 
     # First valid key index (left-padding); 0 when the whole cache is valid.
     if USE_CACHE_START:
-        kv_lo = tl.load(cache_start + i_b).to(tl.int32)
+        kv_lo = tl.maximum(tl.load(cache_start + i_b).to(tl.int32), 0)
     else:
         kv_lo = 0
 
@@ -283,6 +284,7 @@ def parallax_decode_one_step_kernel(
     tl.store(p_o, out.to(p_o.dtype.element_ty), mask=m_k)
 
 
+@dispatch('parallax')
 def parallax_decode_one_step(
     q: torch.Tensor,
     r: torch.Tensor,

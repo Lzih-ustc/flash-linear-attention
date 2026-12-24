@@ -12,6 +12,7 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.libdevice import tanh
 
 from fla.ops.utils.op import exp
 from fla.utils import autotune_cache_kwargs, input_guard
@@ -87,9 +88,9 @@ def matmul_kernel(
     # Map program ids `pid` to the block of C it should compute.
     # This is done in a grouped ordering to promote L2 data reuse.
     # See above `L2 Cache Optimizations` section for details.
-    i_b, i_m, i_n = tl.program_id(0).to(tl.int64), tl.program_id(1), tl.program_id(2)
+    i_b, i_m, i_n = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
 
-    NM, NN = tl.num_programs(1), tl.num_programs(2)
+    NM, NN = tl.num_programs(1).to(tl.int64), tl.num_programs(2).to(tl.int64)
     i_m, i_n = tl.swizzle2d(i_m, i_n, NM, NN, G)
 
     # ----------------------------------------------------------
@@ -163,13 +164,6 @@ def leaky_relu(x):
 def sigmoid(x):
     # σ(x) = 1 / (1 + exp(-x))
     return 1.0 / (1.0 + exp(-x))
-
-
-@triton.jit
-def tanh(x):
-    # tanh(x) = (exp(x) - exp(-x)) / (exp(x) + exp(-x))
-    # 2 * sigmoid(2x) - 1
-    return (exp(x) - exp(-x)) / (exp(x) + exp(-x))
 
 
 @triton.jit

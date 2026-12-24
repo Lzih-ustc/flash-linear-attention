@@ -8,11 +8,13 @@
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from einops import rearrange
 from transformers.models.llama.modeling_llama import LlamaRMSNorm
 
 from fla.modules import GroupNorm, GroupNormLinear, LayerNorm, LayerNormLinear, RMSNorm, RMSNormLinear
-from fla.modules.layernorm import GroupNormRef
+from fla.modules.fused_bitlinear import activation_quant, layer_norm_linear_quant, weight_quant
+from fla.modules.norm.layernorm import GroupNormRef, rms_norm_ref
 from fla.utils import assert_close, device
 
 
@@ -88,28 +90,69 @@ def test_groupnorm(B: int, T: int, D: int, G: int, is_rms_norm: bool):
     assert_close('db', ref_db, tri_db, 1e-3)
 
 
-@pytest.mark.parametrize("B", [2])
-@pytest.mark.parametrize("H", [2])
-@pytest.mark.parametrize("T", [512])
-@pytest.mark.parametrize("D", [50, 64, 128, 256])
-def test_rmsnorm(B: int, H: int, T: int, D: int):
-    x = torch.randn(B, H, T, D).to(device).requires_grad_(True)
-    ref = LlamaRMSNorm(D, eps=0).to(device)
-    tri = RMSNorm(D, eps=0).to(device)
-    nn.init.normal_(ref.weight)
-    tri.weight.data.copy_(ref.weight.data)
+@pytest.mark.parametrize(
+    ('T', 'D', 'zero_centered_weight', 'prenorm', 'dtype'),
+    [
+        pytest.param(*test, id="T{}-D{}-zero_centered_weight{}-prenorm{}-{}".format(*test))
+        for test in [
+            (512, 50, False, False, torch.float32),
+            (512, 64, False, False, torch.float32),
+            (512, 128, False, False, torch.float32),
+            (512, 256, False, False, torch.float32),
+            (300, 50, True, True, torch.float32),
+            (512, 128, True, False, torch.bfloat16),
+            (7, 1024, True, True, torch.bfloat16),
+        ]
+    ],
+)
+def test_rmsnorm(T: int, D: int, zero_centered_weight: bool, prenorm: bool, dtype: torch.dtype):
+    torch.manual_seed(42)
+    eps = 1e-6 if zero_centered_weight else 0.
+    # cover the public constructor's positional device and dtype arguments.
+    tri = RMSNorm(D, True, False, eps, device, dtype, zero_centered_weight=zero_centered_weight)
+    torch.testing.assert_close(tri.weight, torch.full_like(tri.weight, 0. if zero_centered_weight else 1.))
+    nn.init.normal_(tri.weight, std=0.1 if zero_centered_weight else 1.)
+    ref_weight = tri.weight.detach().clone().requires_grad_(True)
+    x = torch.randn(2, 2, T, D, device=device, dtype=dtype).requires_grad_(True)
+    residual = torch.randn_like(x).requires_grad_(True) if prenorm else None
+    dy = torch.randn_like(x)
+    dresidual = torch.randn_like(x) if prenorm else None
 
-    ref_y = ref(x)
-    tri_y = tri(x)
-    ref_dx = torch.autograd.grad(ref(x).sum(), x)[0]
-    tri_dx = torch.autograd.grad(tri(x).sum(), x)[0]
+    ref_y, ref_residual = rms_norm_ref(
+        x=x,
+        weight=1. + ref_weight.float() if zero_centered_weight else ref_weight,
+        bias=None,
+        residual=residual,
+        eps=eps,
+        prenorm=True,
+        upcast=True,
+    )
+    ref_residual = ref_residual.to(dtype)
+    if prenorm:
+        torch.autograd.backward((ref_y, ref_residual), (dy, dresidual))
+    else:
+        ref_y.backward(dy)
+    ref_dx, ref_dw = x.grad, ref_weight.grad
+    ref_dresidual = residual.grad if prenorm else None
+    x.grad = None
+    if prenorm:
+        residual.grad = None
+        tri_y, tri_residual = tri(x=x, residual=residual, prenorm=True)
+        torch.autograd.backward((tri_y, tri_residual), (dy, dresidual))
+    else:
+        tri_y = tri(x)
+        tri_y.backward(dy)
+    tri_dx, tri_dw = x.grad, tri.weight.grad
+    tri_dresidual = residual.grad if prenorm else None
 
-    ref_dw = torch.autograd.grad(ref(x).sum(), ref.weight)[0]
-    tri_dw = torch.autograd.grad(tri(x).sum(), tri.weight)[0]
-
-    assert_close(' y', ref_y, tri_y, 1e-3)
-    assert_close('dx', ref_dx, tri_dx, 1e-3)
-    assert_close('dw', ref_dw, tri_dw, 1e-3)
+    tol = 1e-3 if dtype == torch.float32 else 5e-3
+    assert_close(' y', ref_y, tri_y, tol)
+    assert_close('dx', ref_dx, tri_dx, tol)
+    assert_close('dw', ref_dw, tri_dw, tol)
+    if prenorm:
+        assert_close('residual', ref_residual, tri_residual, tol)
+        assert_close('dresidual', ref_dresidual, tri_dresidual, tol)
+    assert tri_dw.dtype == dtype
 
 
 @pytest.mark.parametrize("N", [1, 16, 128])
@@ -146,6 +189,104 @@ def test_layernorm_linear(N: int, D: int):
     assert_close(' db', ref_db, tri_db, 1e-3)
     assert_close('dlw', ref_dlw, tri_dlw, 1e-3)
     assert_close('dlb', ref_dlb, tri_dlb, 1e-3)
+
+
+@pytest.mark.parametrize(
+    ('T', 'D', 'is_rms_norm', 'affine', 'has_residual', 'prenorm', 'residual_in_fp32', 'has_linear_bias', 'contiguous'),
+    [
+        (1, 64, False, True, False, False, False, True, True),
+        (7, 50, True, True, False, False, False, True, True),
+        (33, 128, False, True, True, True, False, True, True),
+        (257, 128, True, True, True, True, True, True, True),
+        (17, 64, False, False, True, False, True, True, True),
+        (32, 128, True, False, False, True, True, True, True),
+        (65, 257, False, True, True, True, True, False, True),
+        (129, 2048, True, True, False, False, False, False, True),
+        (35, 63, False, True, True, True, True, False, False),
+    ],
+    ids=[
+        'single-row', 'partial-row', 'residual', 'fp32-residual', 'no-affine', 'prenorm',
+        'partial-residual', 'bitlinear', 'non-contiguous',
+    ],
+)
+@pytest.mark.parametrize(
+    ('dtype', 'amp_dtype'),
+    [(torch.float32, None), (torch.float16, None), (torch.bfloat16, None),
+     (torch.float32, torch.float16), (torch.float32, torch.bfloat16)],
+    ids=['fp32', 'fp16', 'bf16', 'amp-fp16', 'amp-bf16'],
+)
+def test_layernorm_linear_quant(
+    T: int,
+    D: int,
+    is_rms_norm: bool,
+    affine: bool,
+    has_residual: bool,
+    prenorm: bool,
+    residual_in_fp32: bool,
+    has_linear_bias: bool,
+    contiguous: bool,
+    dtype: torch.dtype,
+    amp_dtype: torch.dtype | None,
+):
+    torch.manual_seed(42)
+    x = torch.randn(T, D, device=device, dtype=dtype)
+    if not contiguous:
+        x = x.t().contiguous().t()
+    x.requires_grad_()
+    w = torch.randn(D, device=device, dtype=dtype).requires_grad_() if affine else None
+    b = torch.randn(D, device=device, dtype=dtype).requires_grad_() if affine else None
+    linear_weight = torch.randn(32, D, device=device, dtype=dtype).requires_grad_()
+    linear_bias = torch.randn(32, device=device, dtype=dtype).requires_grad_() if has_linear_bias else None
+    residual = torch.randn_like(x, dtype=torch.float32 if residual_in_fp32 else dtype) if has_residual else None
+    if residual is not None:
+        residual.requires_grad_()
+    inputs = {
+        name: tensor
+        for name, tensor in zip(('dx', 'dw', 'db', 'dlw', 'dlb', 'dresidual'), (x, w, b, linear_weight, linear_bias, residual))
+        if tensor is not None
+    }
+    eps = 1e-6
+    out_dtype = amp_dtype or dtype
+
+    ref_residual = x.float() + residual.float() if has_residual else x.float()
+    ref_norm = ref_residual if is_rms_norm else ref_residual - ref_residual.mean(-1, keepdim=True)
+    ref_norm = ref_norm * torch.rsqrt(ref_norm.square().mean(-1, keepdim=True) + eps)
+    if affine:
+        ref_norm = ref_norm * w.float() + b.float()
+    ref_quant = ref_norm + (activation_quant(ref_norm) - ref_norm).detach()
+    ref_weight = linear_weight + (weight_quant(linear_weight) - linear_weight).detach()
+    ref = F.linear(
+        input=ref_quant.to(out_dtype),
+        weight=ref_weight.to(out_dtype),
+        bias=linear_bias.to(out_dtype) if linear_bias is not None else None,
+    )
+    if prenorm:
+        ref_residual = ref_residual.to(residual.dtype if has_residual else torch.float32 if residual_in_fp32 else dtype)
+        ref = (ref, ref_residual)
+
+    with torch.autocast(device_type=device, dtype=amp_dtype, enabled=amp_dtype is not None):
+        tri = layer_norm_linear_quant(
+            x=x,
+            norm_weight=w,
+            norm_bias=b,
+            linear_weight=linear_weight,
+            linear_bias=linear_bias,
+            residual=residual,
+            eps=eps,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
+            is_rms_norm=is_rms_norm,
+        )
+    ref, tri = (ref, tri) if prenorm else ((ref,), (tri,))
+    do = tuple(torch.randn_like(output) for output in ref)
+    ref_grads = torch.autograd.grad(ref, tuple(inputs.values()), do)
+    tri_grads = torch.autograd.grad(tri, tuple(inputs.values()), do)
+    for name, expected, actual in zip(('o', 'residual'), ref, tri, strict=False):
+        assert torch.isfinite(actual).all()
+        assert_close(name, expected, actual, 0.01)
+    for name, expected, actual in zip(inputs, ref_grads, tri_grads, strict=True):
+        assert torch.isfinite(actual).all()
+        assert_close(name, expected, actual, 0.01)
 
 
 @pytest.mark.parametrize("N", [1, 16, 128])

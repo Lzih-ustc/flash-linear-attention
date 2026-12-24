@@ -26,6 +26,8 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
+
 
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None
@@ -52,8 +54,8 @@ def _forward_chunk_summary(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t = tl.program_id(0)
-    h = tl.program_id(1)
+    i_t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
     chunk_id = tl.program_id(2).to(tl.int64)
 
     if IS_VARLEN:
@@ -214,8 +216,8 @@ def _forward_chunk_out(
     USE_INITIAL_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t = tl.program_id(0)
-    h = tl.program_id(1)
+    i_t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
     chunk_id = tl.program_id(2).to(tl.int64)
 
     if IS_VARLEN:
@@ -328,13 +330,12 @@ def _atk_fwd_stages(
     is_varlen = cu_seqlens is not None
 
     if is_varlen:
-        from fla.ops.utils import prepare_chunk_indices
+        from fla.ops.utils import get_max_num_splits, prepare_chunk_indices, prepare_lens
         N = len(cu_seqlens) - 1
         chunk_indices = prepare_chunk_indices(cu_seqlens, CHUNK_LEN)
         NT = len(chunk_indices)
 
-        seq_lens = [cu_seqlens[i + 1] - cu_seqlens[i] for i in range(N)]
-        max_chunks = max(triton.cdiv(s.item(), CHUNK_LEN) for s in seq_lens)
+        max_chunks = get_max_num_splits(cu_seqlens, CHUNK_LEN)
 
         a = torch.empty(N, max_chunks, H, D, dtype=torch.float32, device=k.device)
         sa = torch.empty(N, max_chunks, H, dtype=torch.float32, device=k.device)
@@ -406,19 +407,29 @@ def _atk_fwd_stages(
         num_warps=4
     )
 
+    # The final state stays in the scan's FP32, as the fused recurrent kernel
+    # keeps it, so a cached prefill hands decode the state it accumulated.
     at = None
     if output_final_state:
         if is_varlen:
-            seq_lens = [cu_seqlens[i + 1] - cu_seqlens[i] for i in range(N)]
-            last_chunk_indices = [triton.cdiv(s.item(), CHUNK_LEN) - 1 for s in seq_lens]
-            at = torch.stack([ac[i, last_chunk_indices[i], :, :] for i in range(N)], dim=0).to(k.dtype)
+            if max_chunks == 0:
+                # every sequence is empty, so there is no chunk to gather from
+                at = ac.new_zeros(N, H, D) if initial_A_state is None else initial_A_state.float().clone()
+            else:
+                # gather each sequence's last chunk in one indexing op: reading the indices into Python
+                # would synchronize the host once per sequence
+                last_chunk_indices = triton.cdiv(prepare_lens(cu_seqlens).long(), CHUNK_LEN) - 1
+                at = ac[torch.arange(N, device=ac.device), last_chunk_indices.clamp(min=0)]
+                # an empty sequence has no chunk of its own and keeps the state it came in with
+                empty = (last_chunk_indices < 0)[:, None, None]
+                at = torch.where(empty, 0.0 if initial_A_state is None else initial_A_state, at).float()
         else:
-            at = ac[:, -1, :, :].contiguous().to(k.dtype)
+            at = ac[:, -1, :, :].contiguous()
 
     return k_precond.to(k.dtype), ac, a, sa, at
 
 
-@torch._dynamo.disable
+@dispatch
 def chunk_atk_fwd(
     k: torch.Tensor,
     beta: torch.Tensor,
@@ -442,7 +453,7 @@ def chunk_atk_fwd(
     return k_precond, at
 
 
-@torch._dynamo.disable
+@dispatch
 def recompute_atk_fwd(
     k: torch.Tensor,
     beta: torch.Tensor,

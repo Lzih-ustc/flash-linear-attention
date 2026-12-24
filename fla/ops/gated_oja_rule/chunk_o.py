@@ -10,8 +10,8 @@ import triton
 import triton.language as tl
 
 from fla.ops.utils import prepare_chunk_indices
-from fla.ops.utils.op import exp
-from fla.utils import check_shared_mem, is_nvidia_hopper
+from fla.ops.utils.op import exp, unflatten_program_id
+from fla.utils import autotune_cache_kwargs, check_shared_mem, is_nvidia_hopper
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
@@ -28,7 +28,8 @@ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BT']
+    key=['BT'],
+    **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
 def chunk_oja_fwd_inter(
@@ -52,7 +53,8 @@ def chunk_oja_fwd_inter(
     NG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_hq = i_bh // HQ, i_bh % HQ
     i_h = i_hq // NG
     if IS_VARLEN:
@@ -92,9 +94,9 @@ def chunk_oja_fwd_inter(
         # [BK, BV]
         b_h = tl.load(p_h, mask=m_kv, other=0.0)
         # [BT, BV]
-        b_o = tl.dot(b_q, b_h, b_o)
+        b_o = tl.dot(b_q.to(b_h.dtype), b_h, b_o)
         # [BT, BT]
-        b_A = tl.dot(b_q, b_k, b_A)
+        b_A = tl.dot(b_q, b_k.to(b_q.dtype), b_A)
     p_g = gv + (bos * H + i_h) * V + o_t[:, None] * (H*V) + o_v[None, :]
     p_o = o + (bos * HQ + i_hq) * V + o_t[:, None] * (HQ*V) + o_v[None, :]
     o_A = tl.arange(0, BT)
@@ -134,7 +136,7 @@ def chunk_oja_fwd_intra(
     IS_VARLEN: tl.constexpr,
 ):
     NV = tl.cdiv(V, BV)
-    i_v, i_c, i_bh = tl.program_id(0) % NV, (tl.program_id(0) // NV).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_v, i_c, i_bh = tl.program_id(0).to(tl.int64) % NV, tl.program_id(0).to(tl.int64) // NV, tl.program_id(1).to(tl.int64)
     i_b, i_hq = i_bh // HQ, i_bh % HQ
     i_h = i_hq // NG
     i_t, i_i = i_c // NC, i_c % NC
@@ -173,7 +175,7 @@ def chunk_oja_fwd_intra(
         b_vg = (b_v * exp(b_gn[None, :] - b_gv)).to(b_v.dtype)
         # [BC, BC]
         b_A = tl.load(p_A, mask=m_A, other=0.0)
-        b_o = tl.dot(b_A, b_vg, b_o)
+        b_o = tl.dot(b_A, b_vg.to(b_A.dtype), b_o)
     # [BC, BV]
     b_g = tl.load(p_g, mask=m_rv, other=0.0)
     b_o *= exp(b_g - b_gn[None, :])
@@ -223,7 +225,7 @@ def chunk_oja_fwd_o(
 
     o = v.new_empty(B, T, HQ, V)
     A = q.new_empty(B, T, HQ, BT)
-    def grid(meta): return (triton.cdiv(V, meta['BV']), NT, B * HQ)
+    def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * HQ)
     chunk_oja_fwd_inter[grid](
         q,
         k,
@@ -274,7 +276,8 @@ def chunk_oja_fwd_o(
         triton.Config({}, num_warps=num_warps)
         for num_warps in [2, 4, 8]
     ],
-    key=["BT"]
+    key=["BT"],
+    **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
 def chunk_oja_bwd_kernel_dA(
@@ -296,7 +299,7 @@ def chunk_oja_bwd_kernel_dA(
     IS_VARLEN: tl.constexpr,
 ):
     NV = tl.cdiv(V, BV)
-    i_v, i_c, i_bh = tl.program_id(0) % NV, (tl.program_id(0) // NV).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_v, i_c, i_bh = tl.program_id(0).to(tl.int64) % NV, tl.program_id(0).to(tl.int64) // NV, tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     i_t, i_i, i_j = i_c // (NC * NC), (i_c % (NC * NC)) // NC, (i_c % (NC * NC)) % NC
     if IS_VARLEN:
@@ -337,7 +340,7 @@ def chunk_oja_bwd_kernel_dA(
         b_gv = tl.load(p_gv, mask=m_vj, other=0.0)
         b_vg = (b_v * exp(b_gn[:, None] - b_gv)).to(b_v.dtype)
         # [BC, BC]
-        b_dA = tl.dot(b_do, b_vg)
+        b_dA = tl.dot(b_do, b_vg.to(b_do.dtype))
     elif i_i == i_j:
         o_r = i_t * BT + i_i * BC + tl.arange(0, BC)
         m_rv = (o_r[:, None] < T) & (o_v[None, :] < V)
@@ -392,7 +395,7 @@ def chunk_oja_bwd_dA(
     NV = triton.cdiv(V, BV)
 
     dA = v.new_empty(NV, B, T, H, BT)
-    # 计算dA
+    # compute dA
     grid = (NV * NT * NC * NC, B * H)
     chunk_oja_bwd_kernel_dA[grid](
         v,
@@ -425,7 +428,8 @@ def chunk_oja_bwd_dA(
         for num_warps in [2, 4]
         for num_stages in [2, 3, 4]
     ],
-    key=['BT']
+    key=['BT'],
+    **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
 def chunk_oja_bwd_kernel_dqk(
@@ -451,7 +455,8 @@ def chunk_oja_bwd_kernel_dqk(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_k, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_tg = i_t
@@ -464,7 +469,7 @@ def chunk_oja_bwd_kernel_dqk(
         NT = tl.cdiv(T, BT)
         i_tg = i_b * NT + i_t
         bos, eos = i_b * T, i_b * T + T
-        all = tl.cast(B * T, tl.int64)
+        all = B * T.to(tl.int64)
 
     o_i = tl.arange(0, BT)
     m_s = o_i[:, None] >= o_i[None, :]
@@ -488,7 +493,7 @@ def chunk_oja_bwd_kernel_dqk(
 
     b_dq = tl.zeros([BT, BK], dtype=tl.float32)
 
-    # 先计算do对应的dq
+    # compute dq from do
     for i_v in range(tl.cdiv(V, BV)):
         o_v = i_v * BV + tl.arange(0, BV)
         m_h = (o_v[:, None] < V) & (o_k[None, :] < K)
@@ -502,7 +507,7 @@ def chunk_oja_bwd_kernel_dqk(
         b_do = (b_do * exp(b_gv) * scale).to(b_do.dtype)
         b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
 
-    # 接着计算dA对应的dq, dk
+    # compute dq and dk from dA
     p_dA = dA + (bos*H + i_h) * BT + o_t[:, None] * (H*BT) + o_A[None, :]
     p_dq = dq + (bos*H + i_h) * K + o_t[:, None] * (H*K) + o_k[None, :]
     p_dk = dk + (bos*H + i_h) * K + o_t[:, None] * (H*K) + o_k[None, :]
@@ -541,8 +546,8 @@ def chunk_oja_bwd_dqk(
     dq = torch.empty_like(q)
     dk = torch.empty_like(k)
     A = dA.new_empty(NK, B, T, H, BT)
-    # 计算dA
-    grid = (NK, NT, B * H)
+    # compute A, dq and dk
+    grid = (NK * NT, B * H)
     chunk_oja_bwd_kernel_dqk[grid](
         q,
         k,
@@ -596,7 +601,7 @@ def chunk_oja_bwd_kernel_dv_o(
     IS_VARLEN: tl.constexpr,
 ):
     NV = tl.cdiv(V, BV)
-    i_v, i_c, i_bh = tl.program_id(0) % NV, (tl.program_id(0) // NV).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_v, i_c, i_bh = tl.program_id(0).to(tl.int64) % NV, tl.program_id(0).to(tl.int64) // NV, tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     i_t, i_i = i_c // NC, i_c % NC
     if IS_VARLEN:
@@ -631,7 +636,8 @@ def chunk_oja_bwd_kernel_dv_o(
         p_do = do + (bos*H+i_h) * V + o_j[:, None] * (H*V) + o_v[None, :]
         # [BC, BV]
         b_g = tl.load(p_g, mask=m_jv, other=0.0)
-        b_do = tl.load(p_do, mask=m_jv, other=0.0) * exp(b_g - b_gn[None, :])
+        # padded rows load g=0, so mask their decay before it can produce 0 * inf
+        b_do = tl.load(p_do, mask=m_jv, other=0.0) * tl.where(m_jv, exp(b_g - b_gn[None, :]), 0.0)
         # [BC, BC]
         b_A = tl.load(p_A, mask=m_A, other=0.0)
         # [BC, BV]
@@ -696,7 +702,7 @@ def chunk_oja_bwd_dv_o(
 
     dv2 = torch.empty_like(v, dtype=torch.float)
     dgv = torch.empty_like(gv)
-    # 计算dA
+    # compute dv and dgv
     def grid(meta): return (triton.cdiv(V, meta['BV']) * NT * NC, B * H)
     chunk_oja_bwd_kernel_dv_o[grid](
         v=v,

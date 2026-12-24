@@ -5,13 +5,17 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import warnings
+
 import pytest
 import torch
 import torch._dynamo
+import triton
 from torch._dynamo.utils import counters
 
-import fla.utils as fu
+from fla import utils
 from fla.ops.utils.index import (
+    get_max_num_splits,
     prepare_chunk_indices,
     prepare_chunk_offsets,
     prepare_position_ids,
@@ -34,7 +38,11 @@ def ref_prepare_position_ids(cu_seqlens):
 
 
 def ref_prepare_sequence_ids(cu_seqlens):
-    return ref_prepare_position_ids(cu_seqlens).eq(0).cumsum(0) - 1
+    lens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+    return torch.cat([
+        torch.full((n,), i, dtype=cu_seqlens.dtype, device=cu_seqlens.device)
+        for i, n in enumerate(lens)
+    ])
 
 
 def ref_prepare_token_indices(cu_seqlens):
@@ -84,7 +92,7 @@ HELPERS = [
 HELPER_IDS = [h[0] for h in HELPERS]
 
 skip_npu_compile = pytest.mark.skipif(
-    fu.IS_NPU,
+    utils.IS_NPU,
     reason='torch.compile graph-count contract is not supported on NPU yet',
 )
 
@@ -102,9 +110,9 @@ def count_unique_graphs(impl, seqlens_cases):
     memoises by tensor identity, so it is disabled here to force every call back
     into the compiled body. Both globals are restored on exit.
     """
-    cache_disabled = fu.FLA_DISABLE_TENSOR_CACHE
+    cache_disabled = utils.FLA_DISABLE_TENSOR_CACHE
     capture = torch._dynamo.config.capture_dynamic_output_shape_ops
-    fu.FLA_DISABLE_TENSOR_CACHE = True
+    utils.FLA_DISABLE_TENSOR_CACHE = True
     torch._dynamo.config.capture_dynamic_output_shape_ops = True
     try:
         torch._dynamo.reset()
@@ -115,7 +123,7 @@ def count_unique_graphs(impl, seqlens_cases):
             torch.testing.assert_close(compiled(cu_seqlens).long(), impl(cu_seqlens).long())
         return counters["stats"].get("unique_graphs", 0)
     finally:
-        fu.FLA_DISABLE_TENSOR_CACHE = cache_disabled
+        utils.FLA_DISABLE_TENSOR_CACHE = cache_disabled
         torch._dynamo.config.capture_dynamic_output_shape_ops = capture
 
 
@@ -135,6 +143,15 @@ def test_cu_seqlens_cpu_matches_device(name, impl, ref):
     cu_seqlens = make_cu_seqlens([5, 7, 8, 13, 14])
     cu_seqlens_cpu = cu_seqlens.cpu()
     torch.testing.assert_close(impl(cu_seqlens).long(), impl(cu_seqlens, cu_seqlens_cpu).long(), msg=f"{name} mismatch")
+
+
+@pytest.mark.parametrize('inference', [False, True], ids=['ordinary', 'inference'])
+def test_chunk_indices_after_cu_seqlens_mutation(inference: bool):
+    with torch.inference_mode(inference):
+        cu = torch.tensor([0, 64, 128], dtype=torch.int32)
+        torch.testing.assert_close(prepare_chunk_indices(cu, 64), cu.new_tensor([[0, 0], [1, 0]]))
+        cu.copy_(cu.new_tensor([0, 32, 128]))
+        torch.testing.assert_close(prepare_chunk_indices(cu, 64), cu.new_tensor([[0, 0], [1, 0], [1, 1]]))
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])
@@ -174,6 +191,16 @@ def test_edge_cases():
         torch.testing.assert_close(ref.long(), opt.long())
 
 
+@pytest.mark.parametrize("seqlens", [[0, 4], [2, 0, 2], [0, 0, 4], [3, 0, 2, 4], [0, 0, 0, 4]])
+def test_sequence_ids_with_empty_sequences(seqlens):
+    cu_seqlens = make_cu_seqlens(seqlens)
+    expected = ref_prepare_sequence_ids(cu_seqlens)
+    torch.testing.assert_close(prepare_sequence_ids(cu_seqlens).long(), expected.long())
+    torch.testing.assert_close(prepare_sequence_ids(cu_seqlens, cu_seqlens.cpu()).long(), expected.long())
+    expected_indices = torch.stack([expected, ref_prepare_position_ids(cu_seqlens)], 1)
+    torch.testing.assert_close(prepare_token_indices(cu_seqlens).long(), expected_indices.long())
+
+
 @skip_npu_compile
 @pytest.mark.parametrize("name,impl,ref", HELPERS, ids=HELPER_IDS)
 def test_no_recompile_across_multi_segment_shapes(name, impl, ref):
@@ -198,3 +225,35 @@ def test_single_vs_multi_segment_specializes_once(name, impl, ref):
     shapes = [[64], [5, 7, 8], [32], [7, 7, 7], [100], [3, 5]]
     n = count_unique_graphs(impl, shapes)
     assert n == 2, f"{name}: expected 2 graphs (single- vs multi-segment specialization), got {n}."
+
+
+@pytest.mark.parametrize("seqlens", [[16], [5, 7, 8, 13, 14], [64, 1, 300]])
+@pytest.mark.parametrize("chunk_size", [16, 64])
+def test_max_num_splits_matches_reference(seqlens, chunk_size):
+    cu_seqlens = make_cu_seqlens(seqlens)
+    expected = triton.cdiv(max(seqlens), chunk_size)
+    assert get_max_num_splits(cu_seqlens, chunk_size) == expected
+    assert get_max_num_splits(cu_seqlens, chunk_size, cu_seqlens.cpu()) == expected
+
+
+@pytest.mark.skipif(device != 'cuda', reason="Host-sync counting relies on torch.cuda.set_sync_debug_mode")
+def test_max_num_splits_syncs_once_regardless_of_batch():
+    """The longest sequence must come from one device reduction.
+
+    Walking `cu_seqlens` on the host instead costs a kernel launch and a host synchronization per
+    sequence, which serializes the host against the GPU as the batch grows.
+    """
+    def count_syncs(n_seqs):
+        cu_seqlens = make_cu_seqlens([64] * n_seqs)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            torch.cuda.set_sync_debug_mode('warn')
+            try:
+                get_max_num_splits(cu_seqlens, 16)
+            finally:
+                torch.cuda.set_sync_debug_mode('default')
+        # enabling the mode warns about itself, so match only the per-operation warning
+        return sum('called a synchronizing' in str(w.message) for w in caught)
+
+    few, many = count_syncs(4), count_syncs(64)
+    assert few == many, f"syncs grew with the batch: {few} for 4 sequences, {many} for 64"

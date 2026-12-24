@@ -27,6 +27,10 @@ CUDA can use a single command since `triton` lives on PyPI:
 pip install flash-linear-attention[cuda]
 ```
 
+> [!NOTE]
+> On NVIDIA Hopper (sm90) and Blackwell (sm100 / sm120), Triton **3.9.0** or newer is recommended.
+> Blackwell requires at least `triton>=3.7.1`; older releases can hit CUDA illegal memory accesses in kernels such as GDN2.
+
 For ROCm / XPU / CPU, do it in two steps so `torch` (and the matching `triton`
 flavor that `torch` pulls transitively) come from the PyTorch wheel index
 instead of letting the resolver mix and match (pip docs are explicit that
@@ -59,13 +63,13 @@ dance is no longer needed.
 ```sh
 # 1. install CANN 9.1.0 + source set_env.sh
 # 2. install torch / torch_npu / triton-ascend, then fla with the npu extra
-pip install torch==2.9.0 torch_npu==2.9.0.post6 torchvision==0.24.0
-pip install triton-ascend==3.2.2 --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple
+pip install torch==2.10.0 torch_npu==2.10.0.post7 torchvision==0.25.0
+pip install triton-ascend==3.6.0 --extra-index-url=https://triton-ascend.osinfra.cn/pypi/simple
 pip install flash-linear-attention[npu]
 ```
 
-The `[npu]` extra pins `torch==2.9.0`, `torch_npu==2.9.0.post6`, `torchvision==0.24.0`,
-and `triton-ascend==3.2.2` (CANN 9.1.0 stack tested on A2). Install
+The `[npu]` extra pins `torch==2.10.0`, `torch_npu==2.10.0.post7`, `torchvision==0.25.0`,
+and `triton-ascend==3.6.0` (CANN 9.1.0 stack tested on A2). Install
 `triton-ascend` with `--extra-index-url` as shown above.
 
 ## From source

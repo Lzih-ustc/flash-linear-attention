@@ -16,11 +16,11 @@ import triton
 import triton.language as tl
 from einops import reduce
 
-from fla.ops.backends import dispatch
+from fla.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.cumsum import chunk_global_cumsum
-from fla.ops.utils.op import exp2, log2
+from fla.ops.utils.op import exp2, log2, unflatten_program_id
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, check_shared_mem, contiguous
 
 _DEBUG_ASSERTS = os.environ.get("WALL_ATTN_DEBUG", "0") == "1"
@@ -123,7 +123,8 @@ def parallel_wall_attn_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     USE_SCALAR_G: tl.constexpr,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_hq = i_bh // HQ, i_bh % HQ
     i_h = i_hq // G
 
@@ -300,7 +301,8 @@ def parallel_wall_attn_bwd_kernel_dq(
     IS_VARLEN: tl.constexpr,
     USE_SCALAR_G: tl.constexpr,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_hq = i_bh // HQ, i_bh % HQ
     i_h = i_hq // G
 
@@ -491,7 +493,8 @@ def parallel_wall_attn_bwd_kernel_dkv(
     USE_SCALAR_G: tl.constexpr,
     DIAG_BF16: tl.constexpr,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_hq = i_bh // HQ, i_bh % HQ
     i_h = i_hq // G
 
@@ -551,7 +554,9 @@ def parallel_wall_attn_bwd_kernel_dkv(
         b_Rq_bc_k = tl.broadcast_to(b_Rq, (BT, BK))
         b_Rq_bc_q = tl.broadcast_to(b_Rq, (BS, BK))
         b_q = tl.load(p_q, mask=m_q[:, None] & (o_d[None, :] < K), other=0.0)
-        b_pq = tl.load(p_pq, mask=m_q[:, None] & (o_d[None, :] < K), other=0.0).to(tl.float32)
+        m_pq = m_q[:, None] & (o_d[None, :] < K)
+        b_pq = tl.load(p_pq, mask=m_pq, other=0.0).to(tl.float32)
+        b_pq = tl.where(m_pq, b_pq, b_Rq_bc_q)
         b_exp_k = b_Rq_bc_k - b_pk
         # Non-causal keys (key_pos > last query in sub-block) can have
         # exp_k >> 110, overflowing the gradient headroom.  The causal mask
@@ -610,7 +615,9 @@ def parallel_wall_attn_bwd_kernel_dkv(
         b_Rq_bc_k = tl.broadcast_to(b_Rq, (BT, BK))
         b_Rq_bc_q = tl.broadcast_to(b_Rq, (BS, BK))
         b_q = tl.load(p_q, mask=m_q[:, None] & (o_d[None, :] < K), other=0.0)
-        b_pq = tl.load(p_pq, mask=m_q[:, None] & (o_d[None, :] < K), other=0.0).to(tl.float32)
+        m_pq = m_q[:, None] & (o_d[None, :] < K)
+        b_pq = tl.load(p_pq, mask=m_pq, other=0.0).to(tl.float32)
+        b_pq = tl.where(m_pq, b_pq, b_Rq_bc_q)
         b_q_til = (b_q.to(tl.float32) * exp2(b_pq - b_Rq_bc_q)).to(b_q.dtype)
         b_exp_k_off = b_Rq_bc_k - b_pk
         b_exp_k_off_val = exp2(b_exp_k_off)  # CSE: reused for k_til and final dk scaling
@@ -644,7 +651,7 @@ def parallel_wall_attn_bwd_kernel_dkv(
         tl.store(p_dc, b_dc.to(p_dc.dtype.element_ty), mask=m_k)
 
 
-@dispatch('attn')
+@dispatch('wall_attn')
 def parallel_wall_attn_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -697,7 +704,7 @@ def parallel_wall_attn_fwd(
         NT = len(chunk_indices)
         o = torch.empty(B, T, HQ, V, dtype=v.dtype, device=q.device)
         lse = torch.empty(B, T, HQ, dtype=torch.float, device=q.device)
-        parallel_wall_attn_fwd_kernel.fn[(NV, NT, B * HQ)](
+        parallel_wall_attn_fwd_kernel.fn[(NV * NT, B * HQ)](
             q=q, k=k, v=v, o=o,
             g_cumsum=g_cumsum, g_scalar_cumsum=g_scalar_cumsum, sink_bias=sink_bias,
             lse=lse, scale=scale, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices,
@@ -712,7 +719,7 @@ def parallel_wall_attn_fwd(
     T_BUCKET = triton.next_power_of_2(T)
 
     def grid(meta):
-        return (NV, triton.cdiv(T, meta['BT']), B * HQ)
+        return (NV * triton.cdiv(T, meta['BT']), B * HQ)
     parallel_wall_attn_fwd_kernel[grid](
         q=q,
         k=k,
@@ -760,7 +767,7 @@ def parallel_wall_attn_bwd_preprocess(
     return delta
 
 
-@dispatch('attn')
+@dispatch('wall_attn')
 def parallel_wall_attn_bwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -808,11 +815,11 @@ def parallel_wall_attn_bwd(
         if chunk_indices is None:
             chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
         NT = len(chunk_indices)
-        grid = (NV, NT, B * HQ)
+        grid = (NV * NT, B * HQ)
         extra = dict(BT=BT, BS=BS, num_warps=num_warps, num_stages=2)
     else:
         def grid(meta):
-            return (NV, triton.cdiv(T, meta['BT']), B * HQ)
+            return (NV * triton.cdiv(T, meta['BT']), B * HQ)
 
     delta = parallel_wall_attn_bwd_preprocess(o, do, BV)
 

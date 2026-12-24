@@ -5,12 +5,23 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
 
 from fla.ops.utils.op import exp
-from fla.utils import ascend_compile_kwargs, autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, input_guard
+from fla.utils import (
+    IS_NVIDIA,
+    ascend_compile_kwargs,
+    assert_inference_only,
+    autocast_custom_bwd,
+    autocast_custom_fwd,
+    autotune_cache_kwargs,
+    get_multiprocessor_count,
+    input_guard,
+)
 
 
 @triton.heuristics({
@@ -57,7 +68,7 @@ def fused_recurrent_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     STATE_V_FIRST: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     NV, NK = tl.cdiv(V, BV), tl.cdiv(K, BK)
     i_v, i_k, i_nh = (pid % NV).to(tl.int64), ((pid // NV) % NK).to(tl.int64), (pid // (NV * NK)).to(tl.int64)
     i_n, i_h = i_nh // H, i_nh % H
@@ -153,14 +164,6 @@ def fused_recurrent_fwd_kernel(
     'USE_FINAL_STATE_GRADIENT': lambda args: args['dht'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
-@triton.autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps)
-        for num_warps in [4]
-    ],
-    key=['BK', 'BV', 'USE_G', 'USE_G_GAMMA', 'USE_GK', 'USE_GV', 'STATE_V_FIRST'],
-    **autotune_cache_kwargs,
-)
 @triton.jit(do_not_specialize=['B', 'T'])
 def fused_recurrent_bwd_kernel(
     q,
@@ -201,7 +204,7 @@ def fused_recurrent_bwd_kernel(
     IS_VARLEN: tl.constexpr,
     STATE_V_FIRST: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     NV, NK = tl.cdiv(V, BV), tl.cdiv(K, BK)
     i_v, i_k, i_nh = (pid % NV).to(tl.int64), ((pid // NV) % NK).to(tl.int64), (pid // (NV * NK)).to(tl.int64)
     i_n, i_h = i_nh // H, i_nh % H
@@ -406,6 +409,12 @@ def fused_recurrent_bwd_kernel(
         tl.store(p_dh0, b_dh.to(p_dh0.dtype.element_ty), mask=m_h)
 
 
+@lru_cache(maxsize=128)
+def _fused_recurrent_tiling(K: int, V: int) -> tuple[int, int, int, int]:
+    BK, BV = min(triton.next_power_of_2(K), 64), min(triton.next_power_of_2(V), 64)
+    return BK, BV, triton.cdiv(K, BK), triton.cdiv(V, BV)
+
+
 def fused_recurrent_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -420,11 +429,11 @@ def fused_recurrent_fwd(
     reverse: bool = False,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
 ):
     B, T, H, K, V = *k.shape, v.shape[-1]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    BK, BV = min(triton.next_power_of_2(K), 64), min(triton.next_power_of_2(V), 64)
-    NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
+    BK, BV, NK, NV = _fused_recurrent_tiling(K, V)
 
     h0 = initial_state
     if output_final_state:
@@ -434,7 +443,14 @@ def fused_recurrent_fwd(
             ht = q.new_empty(N, H, K, V, dtype=torch.float32)
     else:
         ht = None
-    o = q.new_empty(NK, *v.shape, dtype=torch.float32)
+    # no inplace_final_state: the autotuned kernel re-runs during tuning and would advance an aliased state repeatedly
+    if out is None:
+        o = q.new_empty((NK, *v.shape) if NK > 1 else v.shape, dtype=torch.float32)
+    else:
+        assert_inference_only(q, k, v, g, g_gamma, gk, gv, initial_state)
+        assert out.shape == v.shape
+        assert out.is_contiguous()
+        o = out if NK == 1 else q.new_empty((NK, *v.shape), dtype=torch.float32)
 
     grid = (NV * NK * N * H,)
     fused_recurrent_fwd_kernel[grid](
@@ -464,7 +480,8 @@ def fused_recurrent_fwd(
         REVERSE=reverse,
         STATE_V_FIRST=state_v_first,
     )
-    o = o.sum(0)
+    if NK > 1:
+        o = out.copy_(o.sum(0)) if out is not None else o.sum(0)
     return o, ht
 
 
@@ -488,22 +505,28 @@ def fused_recurrent_bwd(
     B, T, H, K, V = *k.shape, v.shape[-1]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
 
-    BK, BV = min(triton.next_power_of_2(K), 64), min(triton.next_power_of_2(V), 64)
-    NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
+    BK, BV, NK, NV = _fused_recurrent_tiling(K, V)
+
+    num_warps = 4
+    # use single-warp state tiles when long recurrences leave multiprocessors idle.
+    if IS_NVIDIA and state_v_first and B * T >= 32 * N and get_multiprocessor_count(q.device.index) > N * H * NK * NV:
+        BK, BV = min(BK, 16), min(BV, 16)
+        NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
+        num_warps = 1
 
     h0 = initial_state
-    dq = q.new_empty(NV, *q.shape, dtype=torch.float32)
-    dk = q.new_empty(NV, *k.shape, dtype=torch.float32)
-    dv = q.new_empty(NK, *v.shape, dtype=torch.float32)
+    dq = q.new_empty((NV, *q.shape) if NV > 1 else q.shape, dtype=torch.float32)
+    dk = q.new_empty((NV, *k.shape) if NV > 1 else k.shape, dtype=torch.float32)
+    dv = q.new_empty((NK, *v.shape) if NK > 1 else v.shape, dtype=torch.float32)
     dh0 = torch.empty_like(h0) if h0 is not None else None
 
     dg, dgk, dgv = None, None, None
     if g is not None:
-        dg = g.new_empty(NK*NV, *g.shape, dtype=torch.float32)
+        dg = g.new_empty((NK*NV, *g.shape) if NK*NV > 1 else g.shape, dtype=torch.float32)
     if gk is not None:
-        dgk = gk.new_empty(NV, *gk.shape, dtype=torch.float32)
+        dgk = gk.new_empty((NV, *gk.shape) if NV > 1 else gk.shape, dtype=torch.float32)
     if gv is not None:
-        dgv = gv.new_empty(NK, *gv.shape, dtype=torch.float32)
+        dgv = gv.new_empty((NK, *gv.shape) if NK > 1 else gv.shape, dtype=torch.float32)
 
     grid = (NV * NK * N * H,)
     # disable auto-multi-buffer on the gate-gradient accumulate
@@ -541,17 +564,26 @@ def fused_recurrent_bwd(
         USE_GV=gv is not None,
         REVERSE=reverse,
         STATE_V_FIRST=state_v_first,
+        num_warps=num_warps,
         **ascend_compile_kwargs(),
     )
-    dq = dq.sum(0)
-    dk = dk.sum(0)
-    dv = dv.sum(0)
+    if NV > 1:
+        dq = dq.sum(0)
+        dk = dk.sum(0)
+    if NK > 1:
+        dv = dv.sum(0)
     if g is not None:
-        dg = dg.sum(0).to(g)
+        if NK*NV > 1:
+            dg = dg.sum(0)
+        dg = dg.to(g)
     if gk is not None:
-        dgk = dgk.sum(0).to(gk)
+        if NV > 1:
+            dgk = dgk.sum(0)
+        dgk = dgk.to(gk)
     if gv is not None:
-        dgv = dgv.sum(0).to(gv)
+        if NK > 1:
+            dgv = dgv.sum(0)
+        dgv = dgv.to(gv)
 
     return dq, dk, dv, dg, dgk, dgv, dh0
 

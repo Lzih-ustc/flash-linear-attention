@@ -51,7 +51,7 @@ def naive_attn_decoding_kernel(
     USE_G: tl.constexpr,
     USE_SINK_BIAS: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     NV = tl.cdiv(V, BV)
     i_v, i_bh = pid % NV, (pid // NV).to(tl.int64)
     i_b, i_hq = i_bh // HQ, i_bh % HQ
@@ -68,6 +68,9 @@ def naive_attn_decoding_kernel(
     p_o = o + i_bh * V + o_v
 
     b_q = tl.load(p_q, mask=o_d < K, other=0.0)
+    if b_q.dtype == tl.float16:
+        # Keep the scaled query and the QK reduction in FP32.
+        b_q = b_q.to(tl.float32)
     b_q = (b_q * scale).to(b_q.dtype)
 
     b_o = tl.zeros([BV], dtype=tl.float32)

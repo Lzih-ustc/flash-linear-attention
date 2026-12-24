@@ -11,11 +11,11 @@ import triton.language as tl
 
 from fla.ops.utils import softmax_bwd, softmax_fwd
 from fla.ops.utils.logcumsumexp import logcumsumexp_fwd_kernel
-from fla.ops.utils.op import exp
+from fla.ops.utils.op import exp, unflatten_program_id
 from fla.utils import input_guard
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_fwd_kernel_h(
     k,
     v,
@@ -29,12 +29,12 @@ def chunk_abc_fwd_kernel_h(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     NORMK: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
 ):
-    i_v, i_k, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    i_v, i_k, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
 
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -45,9 +45,10 @@ def chunk_abc_fwd_kernel_h(
         b_h += tl.load(p_h0, mask=m_kv, other=0.0).to(tl.float32)
     if NORMK:
         p_z0 = z + i_bh * T*K + o_k
+        b_zp = tl.load(p_z0, mask=o_k < K, other=0.0).to(tl.float32)
     else:
         p_z0 = z + i_bh * T*V + o_v
-    b_zp = tl.load(p_z0).to(tl.float32)
+        b_zp = tl.load(p_z0, mask=o_v < V, other=0.0).to(tl.float32)
     for i_t in range(NT):
         o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
         m_kt = (o_k[:, None] < K) & (o_t[None, :] < T)
@@ -62,7 +63,8 @@ def chunk_abc_fwd_kernel_h(
         # [BT, BV]
         b_v = tl.load(p_v, mask=m_tv, other=0.0)
         if NORMK:
-            o_zc = (i_t * BT + BT - 1).to(tl.int64) * K + i_k * BK + tl.arange(0, BK)
+            # the last row of the chunk, which is row T - 1 for a partial last chunk
+            o_zc = (tl.minimum(i_t * BT + BT, T) - 1).to(tl.int64) * K + i_k * BK + tl.arange(0, BK)
             p_zc = z + i_bh * T*K + o_zc
             # [BK,]
             b_zc = tl.load(p_zc, mask=o_zc < T*K, other=0.0)
@@ -71,7 +73,8 @@ def chunk_abc_fwd_kernel_h(
             b_h = b_h * b_r[:, None]
             b_k = exp(b_k - b_zc[:, None]).to(b_k.dtype)
         else:
-            o_zc = (i_t * BT + BT - 1).to(tl.int64) * V + i_v * BV + tl.arange(0, BV)
+            # the last row of the chunk, which is row T - 1 for a partial last chunk
+            o_zc = (tl.minimum(i_t * BT + BT, T) - 1).to(tl.int64) * V + i_v * BV + tl.arange(0, BV)
             p_zc = z + i_bh * T*V + o_zc
             # [BV,]
             b_zc = tl.load(p_zc, mask=o_zc < T*V, other=0.0)
@@ -101,7 +104,7 @@ def chunk_abc_fwd_kernel_intra_K(
     NC: tl.constexpr,
 ):
     NV = tl.cdiv(V, BV)
-    i_v, i_c, i_bh = tl.program_id(0) % NV, (tl.program_id(0) // NV).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_v, i_c, i_bh = tl.program_id(0).to(tl.int64) % NV, tl.program_id(0).to(tl.int64) // NV, tl.program_id(1).to(tl.int64)
     i_t, i_i = i_c // NC, i_c % NC
 
     o_r = i_t * BT + i_i * BC + tl.arange(0, BC)
@@ -147,7 +150,7 @@ def chunk_abc_fwd_kernel_intra_K(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_rv)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_fwd_kernel_K(
     q,
     k,
@@ -162,9 +165,10 @@ def chunk_abc_fwd_kernel_K(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_p = tl.maximum(i_t * BT - 1, 0)
 
     o_i = tl.arange(0, BT)
@@ -231,9 +235,9 @@ def chunk_abc_fwd_kernel_intra_V(
     NC: tl.constexpr,
 ):
     NK = tl.cdiv(K, BK)
-    i_k, i_c, i_bh = tl.program_id(0) % NK, (tl.program_id(0) // NK).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_k, i_c, i_bh = tl.program_id(0).to(tl.int64) % NK, tl.program_id(0).to(tl.int64) // NK, tl.program_id(1).to(tl.int64)
     i_t, i_i, i_j = i_c // (NC * NC), (i_c % (NC * NC)) // NC, (i_c % (NC * NC)) % NC
-    n_bh = tl.num_programs(1)
+    n_bh = tl.num_programs(1).to(tl.int64)
 
     o_q = i_t * BT + i_i * BC + tl.arange(0, BC)
     o_k = i_k * BK + tl.arange(0, BK)
@@ -280,7 +284,7 @@ def chunk_abc_fwd_kernel_intra_V(
             tl.store(A + o_A + j, b_A.to(b_q.dtype), mask=m_A)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_fwd_kernel_V(
     q,
     v,
@@ -295,9 +299,10 @@ def chunk_abc_fwd_kernel_V(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_p = tl.maximum(i_t * BT - 1, 0)
 
     o_t = i_t * BT + tl.arange(0, BT)
@@ -342,7 +347,7 @@ def chunk_abc_fwd_kernel_V(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_tv)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_bwd_kernel_dh(
     q,
     z,
@@ -355,10 +360,10 @@ def chunk_abc_bwd_kernel_dh(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
     NORMK: tl.constexpr,
 ):
-    i_k, i_v, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    i_k, i_v, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
 
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -387,10 +392,10 @@ def chunk_abc_bwd_kernel_dh(
             p_z = z + i_bh * T*K + o_k[:, None] + o_t[None, :] * K
             p_zc = z + i_bh * T*K + o_zc
             # [BK,]
-            b_zc = tl.load(p_zc, mask=o_zc < T*K, other=0.0)
+            b_zc = tl.load(p_zc, mask=o_k < K, other=0.0)
             b_r, b_zp = exp(b_zc - b_zp), b_zc
             # [BK, BT]
-            b_z = tl.load(p_z, mask=m_kt, other=0.0)
+            b_z = tl.load(p_z, mask=m_kt, other=float('inf'))
             b_q = (b_q * exp(b_zc[:, None] - b_z)).to(b_q.dtype)
             # [BK, BV]
             b_dh = b_dh * b_r[:, None]
@@ -399,10 +404,10 @@ def chunk_abc_bwd_kernel_dh(
             p_z = z + i_bh * T*V + o_t[:, None] * V + o_v[None, :]
             p_zc = z + i_bh * T*V + o_zc
             # [BV,]
-            b_zc = tl.load(p_zc, mask=o_zc < T*V, other=0.0)
+            b_zc = tl.load(p_zc, mask=o_v < V, other=0.0)
             b_r, b_zp = exp(b_zc - b_zp), b_zc
             # [BT, BV]
-            b_z = tl.load(p_z, mask=m_t[:, None], other=0.0)
+            b_z = tl.load(p_z, mask=m_tv, other=float('inf'))
             b_do = (b_do * exp(b_zc[None, :] - b_z)).to(b_do.dtype)
             # [BK, BV]
             b_dh = b_dh * b_r[None, :]
@@ -410,7 +415,7 @@ def chunk_abc_bwd_kernel_dh(
         b_dh = tl.dot(b_q, b_do, b_dh, allow_tf32=False)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_bwd_kernel_V(
     k,
     v,
@@ -430,17 +435,18 @@ def chunk_abc_bwd_kernel_V(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
 ):
-    i_k, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_p = tl.maximum(i_t * BT - 1, 0)
-    n_bh = tl.num_programs(2)
+    n_bh = tl.num_programs(1).to(tl.int64)
 
     o_t = i_t * BT + tl.arange(0, BT)
     o_k = i_k * BK + tl.arange(0, BK)
     m_t = o_t < T
     m_tk = m_t[:, None] & (o_k[None, :] < K)
-    o_zc = (i_t * BT + BT - 1) * K + o_k
+    o_zc = (tl.minimum(i_t * BT + BT, T) - 1).to(tl.int64) * K + o_k
     o_A = tl.arange(0, BT)
     m_AT = (o_A[:, None] < BT) & m_t[None, :]
     p_k = k + i_bh * T*K + o_t[:, None] * K + o_k[None, :]
@@ -448,7 +454,7 @@ def chunk_abc_bwd_kernel_V(
     p_A = A + i_bh * T * BT + o_A[:, None] + o_t[None, :] * BT
 
     # [BK,]
-    b_zc = tl.load(p_zc, mask=o_zc < T*K, other=0.0)
+    b_zc = tl.load(p_zc, mask=o_k < K, other=0.0)
     # [BT, BK]
     b_k = tl.load(p_k, mask=m_tk, other=0.0)
     b_k = exp(b_k - b_zc[None, :]).to(b_k.dtype)
@@ -494,9 +500,9 @@ def chunk_abc_bwd_kernel_V(
     p_z = z + i_bh * T*K + o_t[:, None] * K + o_k[None, :]
     p_zp = z + i_bh * T*K + o_zp
     # [BK,]
-    b_zp = tl.load(p_zp, mask=o_zp < T*K, other=0.0)
+    b_zp = tl.load(p_zp, mask=o_k < K, other=0.0)
     # [BT, BK]
-    b_z = tl.load(p_z, mask=m_tk, other=0.0)
+    b_z = tl.load(p_z, mask=m_tk, other=float('inf'))
     b_z = exp(b_zp[None, :] - b_z)
     # [BT, BK]
     b_dq = b_dq * b_z
@@ -532,7 +538,7 @@ def chunk_abc_bwd_kernel_intra_V(
     NC: tl.constexpr,
 ):
     NK = tl.cdiv(K, BK)
-    i_k, i_c, i_bh = tl.program_id(0) % NK, (tl.program_id(0) // NK).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_k, i_c, i_bh = tl.program_id(0).to(tl.int64) % NK, tl.program_id(0).to(tl.int64) // NK, tl.program_id(1).to(tl.int64)
     i_t, i_i = i_c // NC, i_c % NC
 
     o_r = i_t * BT + i_i * BC + tl.arange(0, BC)
@@ -542,7 +548,7 @@ def chunk_abc_bwd_kernel_intra_V(
     p_z = z + i_bh * T*K + o_r[:, None] * K + o_k[None, :]
     p_zn = z + i_bh * T*K + o_zn
     # [BK,]
-    b_zn = tl.load(p_zn, mask=o_zn < T*K, other=0.0)
+    b_zn = tl.load(p_zn, mask=(i_t * BT + i_i * BC < T) & (o_k < K), other=0.0)
     # [BC, BK]
     b_z = tl.load(p_z, mask=m_rk, other=0.0)
     b_zq = exp(b_zn[None, :] - b_z)
@@ -572,7 +578,7 @@ def chunk_abc_bwd_kernel_intra_V(
         # [BC,]
         b_dA = tl.load(dA + o_dA + j, mask=m_dA, other=0)
         # [BK,]
-        b_kj = tl.load(p_kj, mask=o_kj < T*K, other=0.0).to(tl.float32)
+        b_kj = tl.load(p_kj, mask=(i_t * BT + i_i * BC + j < T) & (o_k < K), other=0.0).to(tl.float32)
         # [BC, BK]
         m_i = o_i[:, None] >= j
         # [BC, BK]
@@ -581,11 +587,11 @@ def chunk_abc_bwd_kernel_intra_V(
     tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_rk)
 
     tl.debug_barrier()
-    o_zn = (i_t * BT + i_i * BC + BC - 1) * K + o_k
+    o_zn = (tl.minimum(i_t * BT + i_i * BC + BC, T) - 1).to(tl.int64) * K + o_k
     p_k = k + i_bh * T*K + o_r[:, None] * K + o_k[None, :]
     p_zn = z + i_bh * T*K + o_zn
     # [BK,]
-    b_zn = tl.load(p_zn, mask=o_zn < T*K, other=0.0)
+    b_zn = tl.load(p_zn, mask=o_k < K, other=0.0)
     # [BC, BK]
     b_k = tl.load(p_k, mask=m_rk, other=0.0)
     b_kz = exp(b_k - b_zn[None, :])
@@ -600,7 +606,7 @@ def chunk_abc_bwd_kernel_intra_V(
         p_dA = dA + i_bh * T * BT + o_j[:, None] * BT + o_dAi[None, :]
         # [BC, BK]
         b_q = tl.load(p_q, mask=m_jk, other=0.0)
-        b_z = tl.load(p_z, mask=m_jk, other=0.0)
+        b_z = tl.load(p_z, mask=m_jk, other=float('inf'))
         b_qz = (b_q * exp(b_zn[None, :] - b_z)).to(b_q.dtype)
         # [BC, BC]
         b_dA = tl.load(p_dA, mask=m_dA2, other=0.0)
@@ -610,14 +616,15 @@ def chunk_abc_bwd_kernel_intra_V(
 
     o_dA = i_bh * T * BT + (i_t * BT + i_i * BC) * BT + i_i * BC + tl.arange(0, BC)
     for j in range(0, BC):
+        m_j = (i_t * BT + i_i * BC + j) < T
         o_qj = (i_t * BT + i_i * BC + j) * K + o_k
         p_qj = q + i_bh * T*K + o_qj
         p_zj = z + i_bh * T*K + o_qj
         # [BC,]
-        b_dA = tl.load(dA + o_dA + j * BT, mask=(i_t * BT + i_i * BC + j < T), other=0)
+        b_dA = tl.load(dA + o_dA + j * BT, mask=m_j, other=0)
         # [BK,]
-        b_qj = tl.load(p_qj, mask=o_qj < T*K, other=0.0).to(tl.float32)
-        b_zj = tl.load(p_zj, mask=o_qj < T*K, other=0.0).to(tl.float32)
+        b_qj = tl.load(p_qj, mask=m_j & (o_k < K), other=0.0).to(tl.float32)
+        b_zj = tl.load(p_zj, mask=m_j & (o_k < K), other=float('inf')).to(tl.float32)
         # [BC, BK]
         m_i = o_i[:, None] <= j
         b_dk += tl.where(m_i, b_dA[:, None] * b_qj[None, :] * exp(b_k - b_zj[None, :]), 0.)
@@ -640,9 +647,9 @@ def chunk_abc_bwd_kernel_intra_K(
     NC: tl.constexpr,
 ):
     NV = tl.cdiv(V, BV)
-    i_v, i_c, i_bh = tl.program_id(0) % NV, (tl.program_id(0) // NV).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_v, i_c, i_bh = tl.program_id(0).to(tl.int64) % NV, tl.program_id(0).to(tl.int64) // NV, tl.program_id(1).to(tl.int64)
     i_t, i_i, i_j = i_c // (NC * NC), (i_c % (NC * NC)) // NC, (i_c % (NC * NC)) % NC
-    n_bh = tl.num_programs(1)
+    n_bh = tl.num_programs(1).to(tl.int64)
 
     o_r = i_t * BT + i_i * BC + tl.arange(0, BC)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -657,7 +664,7 @@ def chunk_abc_bwd_kernel_intra_K(
         p_do = do + i_bh * T*V + o_r[:, None] * V + o_v[None, :]
         p_dA = dA+(i_bh+i_v*n_bh)*T*BT + o_r[:, None] * BT + o_Aj[None, :]
         # [BV,]
-        b_zn = tl.load(p_zn, mask=o_zn < T*V, other=0.0)
+        b_zn = tl.load(p_zn, mask=(i_t * BT + i_i * BC < T) & (o_v < V), other=0.0)
         # [BC, BV]
         b_z = tl.load(p_z, mask=m_rv, other=0.0)
         b_do = tl.load(p_do, mask=m_rv, other=0.0)
@@ -682,14 +689,14 @@ def chunk_abc_bwd_kernel_intra_K(
             o_vj = (i_t * BT + i_j * BC + j) * V + o_v
             p_vj = v + i_bh * T*V + o_vj
             # [BV,]
-            b_v = tl.load(p_vj, mask=o_vj < T*V, other=0.0).to(tl.float32)
+            b_v = tl.load(p_vj, mask=(i_t * BT + i_j * BC + j < T) & (o_v < V), other=0.0).to(tl.float32)
             # [BC,]
             b_dA = tl.sum(b_do * exp(b_v[None, :] - b_z), 1)
             b_dA = tl.where(o_i >= j, b_dA, 0)
             tl.store(dA + o_A + j, b_dA.to(b_do.dtype), mask=m_A)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_bwd_kernel_K(
     q,
     k,
@@ -710,11 +717,12 @@ def chunk_abc_bwd_kernel_K(
     BT: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
 ):
-    i_k, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_p = tl.maximum(i_t * BT - 1, 0)
-    n_bh = tl.num_programs(2)
+    n_bh = tl.num_programs(1).to(tl.int64)
 
     o_i = tl.arange(0, BT)
     m_s = o_i[:, None] >= o_i[None, :]
@@ -745,7 +753,7 @@ def chunk_abc_bwd_kernel_K(
         m_h = (o_v[:, None] < V) & (o_k[None, :] < K)
         m_kv = (o_k[:, None] < K) & (o_v[None, :] < V)
         o_zp = i_p * V + o_v
-        o_zc = (i_t * BT + BT - 1) * V + o_v
+        o_zc = (tl.minimum(i_t * BT + BT, T) - 1).to(tl.int64) * V + o_v
         p_v = v + i_bh * T*V + o_t[:, None] * V + o_v[None, :]
         p_z = z + i_bh * T*V + o_t[:, None] * V + o_v[None, :]
         p_zp = z + i_bh * T*V + o_zp
@@ -757,12 +765,12 @@ def chunk_abc_bwd_kernel_K(
         p_dv = dv + (i_k*n_bh+i_bh) * T*V + o_t[:, None] * V + o_v[None, :]
 
         # [BV,]
-        b_zp = tl.load(p_zp, mask=o_zp < T*V, other=0.0)
-        b_zc = tl.load(p_zc, mask=o_zc < T*V, other=0.0)
+        b_zp = tl.load(p_zp, mask=o_v < V, other=0.0)
+        b_zc = tl.load(p_zc, mask=o_v < V, other=0.0)
         # [BT, BV]
         b_v = tl.load(p_v, mask=m_tv, other=0.0)
         b_v = exp(b_v - b_zc[None, :]).to(b_v.dtype)
-        b_z = tl.load(p_z, mask=m_tv, other=0.0)
+        b_z = tl.load(p_z, mask=m_tv, other=float('inf'))
         b_z = exp(b_zp[None, :] - b_z)
         # [BV, BK]
         b_h = tl.load(p_h, mask=m_h, other=0.0)
@@ -806,17 +814,17 @@ def chunk_abc_bwd_kernel_intra_KV(
     NC: tl.constexpr,
 ):
     NV = tl.cdiv(V, BV)
-    i_v, i_c, i_bh = tl.program_id(0) % NV, (tl.program_id(0) // NV).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_v, i_c, i_bh = tl.program_id(0).to(tl.int64) % NV, tl.program_id(0).to(tl.int64) // NV, tl.program_id(1).to(tl.int64)
     i_t, i_i = i_c // NC, i_c % NC
 
     o_r = i_t * BT + i_i * BC + tl.arange(0, BC)
     o_v = i_v * BV + tl.arange(0, BV)
     m_rv = (o_r[:, None] < T) & (o_v[None, :] < V)
-    o_zn = (i_t * BT + i_i * BC + BC - 1) * V + o_v
+    o_zn = (tl.minimum(i_t * BT + i_i * BC + BC, T) - 1).to(tl.int64) * V + o_v
     p_v = v + i_bh * T*V + o_r[:, None] * V + o_v[None, :]
     p_zn = z + i_bh * T*V + o_zn
     # [BV,]
-    b_zn = tl.load(p_zn, mask=o_zn < T*V, other=0.0)
+    b_zn = tl.load(p_zn, mask=o_v < V, other=0.0)
     # [BC, BV]
     b_v = tl.load(p_v, mask=m_rv, other=0.0)
     b_dv = tl.zeros([BC, BV], dtype=tl.float32)
@@ -829,7 +837,7 @@ def chunk_abc_bwd_kernel_intra_KV(
         p_A = A + i_bh * T * BT + o_Ai[:, None] + o_j[None, :] * BT
         p_do = do + i_bh * T*V + o_j[:, None] * V + o_v[None, :]
         # [BC, BV]
-        b_z = tl.load(p_z, mask=m_jv, other=0.0)
+        b_z = tl.load(p_z, mask=m_jv, other=float('inf'))
         b_do = tl.load(p_do, mask=m_jv, other=0.0)
         b_do = (b_do * exp(b_zn[None, :] - b_z)).to(b_do.dtype)
         # [BC, BC]
@@ -839,6 +847,7 @@ def chunk_abc_bwd_kernel_intra_KV(
 
     o_i = tl.arange(0, BC)
     for j in range(0, BC):
+        m_j = (i_t * BT + i_i * BC + j) < T
         o_vj = (i_t * BT + i_i * BC + j) * V + o_v
         o_Aj = (i_t * BT + i_i * BC + j) * BT + i_i * BC + tl.arange(0, BC)
         p_zj = z + i_bh * T*V + o_vj
@@ -847,8 +856,8 @@ def chunk_abc_bwd_kernel_intra_KV(
         # [BC,]
         b_A = tl.load(p_Aj, mask=o_Aj < T*BT, other=0.0)
         # [BV,]
-        b_z = tl.load(p_zj, mask=o_vj < T*V, other=0.0)
-        b_do = tl.load(p_doj, mask=o_vj < T*V, other=0.0)
+        b_z = tl.load(p_zj, mask=m_j & (o_v < V), other=float('inf'))
+        b_do = tl.load(p_doj, mask=m_j & (o_v < V), other=0.0)
         # [BC, BV]
         m_i = o_i[:, None] <= j
         b_dv += tl.where(m_i, exp(b_v - b_z[None, :]) * b_A[:, None] * b_do[None, :], 0.)
@@ -856,7 +865,7 @@ def chunk_abc_bwd_kernel_intra_KV(
     tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_rv)
 
 
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'NT'])
 def chunk_abc_bwd_kernel_rcum_inter(
     s,
     z,
@@ -866,9 +875,9 @@ def chunk_abc_bwd_kernel_rcum_inter(
     S: tl.constexpr,
     BT: tl.constexpr,
     BS: tl.constexpr,
-    NT: tl.constexpr,
+    NT,
 ):
-    i_m, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64)
+    i_m, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
 
     o_s = i_m * BS + tl.arange(0, BS)
     b_sp = tl.zeros([BS], dtype=tl.float32)
@@ -883,10 +892,10 @@ def chunk_abc_bwd_kernel_rcum_inter(
         p_ss = ss + i_bh * T*S + o_t[:, None] * S + o_s[None, :]
         p_doo = doo + i_bh * T*S + o_t[:, None] * S + o_s[None, :]
         # [BS,]
-        b_zc = tl.load(p_zc, mask=o_zc < T*S, other=0.0)
+        b_zc = tl.load(p_zc, mask=o_s < S, other=0.0)
         # [BT, BS]
         b_s = tl.load(p_s, mask=m_ts, other=0.0)
-        b_z = tl.load(p_z, mask=m_ts, other=0.0)
+        b_z = tl.load(p_z, mask=m_ts, other=float('inf'))
         b_ss = tl.load(p_ss, mask=m_ts, other=0.0)
 
         b_doo = exp(b_s - b_zp[None, :]) * b_sp[None, :]
@@ -910,7 +919,7 @@ def chunk_abc_bwd_kernel_rcum_intra(
     NC: tl.constexpr,
 ):
     NS = tl.cdiv(S, BS)
-    i_s, i_c, i_bh = tl.program_id(0) % NS, (tl.program_id(0) // NS).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_s, i_c, i_bh = tl.program_id(0).to(tl.int64) % NS, tl.program_id(0).to(tl.int64) // NS, tl.program_id(1).to(tl.int64)
     i_t, i_i = i_c // NC, i_c % NC
 
     o_i = tl.arange(0, BC)
@@ -919,14 +928,14 @@ def chunk_abc_bwd_kernel_rcum_intra(
     o_r = i_t * BT + i_i * BC + tl.arange(0, BC)
     o_s = i_s * BS + tl.arange(0, BS)
     m_rs = (o_r[:, None] < T) & (o_s[None, :] < S)
-    o_zn = (i_t * BT + i_i * BC + BC - 1) * S + o_s
+    o_zn = (tl.minimum(i_t * BT + i_i * BC + BC, T) - 1).to(tl.int64) * S + o_s
     p_s = s + i_bh * T*S + o_r[:, None] * S + o_s[None, :]
     p_zn = z + i_bh * T*S + o_zn
     p_doo = doo + i_bh * T*S + o_r[:, None] * S + o_s[None, :]
     # [BC, BS]
     b_s = tl.load(p_s, mask=m_rs, other=0.0)
     # [BS,]
-    b_zn = tl.load(p_zn, mask=o_zn < T*S, other=0.0)
+    b_zn = tl.load(p_zn, mask=o_s < S, other=0.0)
 
     b_doo = tl.zeros([BC, BS], dtype=tl.float32)
     for i_j in range(i_i + 1, NC):
@@ -935,19 +944,20 @@ def chunk_abc_bwd_kernel_rcum_intra(
         p_z = z + i_bh * T*S + o_j[:, None] * S + o_s[None, :]
         p_ss = ss + i_bh * T*S + o_j[:, None] * S + o_s[None, :]
         # [BC, BS]
-        b_z = tl.load(p_z, mask=m_js, other=0.0)
+        b_z = tl.load(p_z, mask=m_js, other=float('inf'))
         b_ss = tl.load(p_ss, mask=m_js, other=0.0)
         # [BC, BS]
         b_doo += b_ss * exp(b_zn[None, :] - b_z)
     b_doo = exp(b_s - b_zn[None, :]) * tl.dot(m_o.to(b_s.dtype), b_doo.to(b_s.dtype), allow_tf32=False)
 
     for j in range(0, BC):
+        m_j = (i_t * BT + i_i * BC + j) < T
         o_sj = (i_t * BT + i_i * BC + j) * S + o_s
         p_zj = z + i_bh * T*S + o_sj
         p_ssj = ss + i_bh * T*S + o_sj
         # [BS,]
-        b_z = tl.load(p_zj, mask=o_sj < T*S, other=0.0)
-        b_ss = tl.load(p_ssj, mask=o_sj < T*S, other=0.0)
+        b_z = tl.load(p_zj, mask=m_j & (o_s < S), other=float('inf'))
+        b_ss = tl.load(p_ssj, mask=m_j & (o_s < S), other=0.0)
         # [BC, BS]
         m_i = o_i[:, None] <= j
         b_doo += tl.where(m_i, exp(b_s - b_z[None, :]) * b_ss[None, :], 0.)
@@ -971,7 +981,7 @@ class ChunkABCFunction(torch.autograd.Function):
         num_stages = 1
 
         def fwd_pre(s, B, H, T, S):
-            # keep cummulative normalizer in fp32
+            # keep cumulative normalizer in fp32
             z = torch.empty_like(s, dtype=torch.float)
             grid = (B * H,)
             logcumsumexp_fwd_kernel[grid](
@@ -1011,7 +1021,7 @@ class ChunkABCFunction(torch.autograd.Function):
         )
         ok1 = torch.empty_like(s)
         Ak = q.new_empty(B, H, T, BT)
-        grid = (NM, NT, B * H)
+        grid = (NM * NT, B * H)
         chunk_abc_fwd_kernel_K[grid](
             q, k, z, hk, ok1, Ak,
             scale=scale,
@@ -1053,7 +1063,7 @@ class ChunkABCFunction(torch.autograd.Function):
         )
         Av = Av.sum(0)
         ov = torch.empty_like(v)
-        grid = (NV, NT, B * H)
+        grid = (NV * NT, B * H)
         chunk_abc_fwd_kernel_V[grid](
             qv, v, z, hv, ov, Av,
             scale=scale,
@@ -1129,7 +1139,7 @@ class ChunkABCFunction(torch.autograd.Function):
         dsv1 = torch.empty_like(s, dtype=torch.float)
         dv = v.new_empty(NM, *v.shape)
         dAv = q.new_zeros(B, H, T, BT)
-        grid = (NM, NT, B * H)
+        grid = (NM * NT, B * H)
         chunk_abc_bwd_kernel_V[grid](
             s, v, z, hv, Av, dov, dhv, dp1, dsv1, dv, dAv,
             scale=scale,
@@ -1176,7 +1186,7 @@ class ChunkABCFunction(torch.autograd.Function):
         dq = torch.empty_like(q)
         dk = torch.empty_like(k)
         dsk1 = s.new_empty(NK, *s.shape, dtype=torch.float)
-        grid = (NK, NT, B * H)
+        grid = (NK * NT, B * H)
         chunk_abc_bwd_kernel_K[grid](
             q, k, s, z, hk, Ak, dok, dhk, dq, dk, dsk1, dAk,
             scale=scale,

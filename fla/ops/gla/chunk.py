@@ -9,14 +9,21 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.ops.backends import dispatch
+from fla.backends import dispatch
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.cumsum import chunk_local_cumsum
-from fla.ops.utils.op import exp2
-from fla.utils import autotune_cache_kwargs, check_shared_mem, input_guard
+from fla.ops.utils.op import exp2, unflatten_program_id
+from fla.utils import (
+    IS_NVIDIA_HOPPER,
+    TRITON_ABOVE_3_6_0,
+    TRITON_ABOVE_3_8_0,
+    autotune_cache_kwargs,
+    check_shared_mem,
+    input_guard,
+)
 
 BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
@@ -35,6 +42,15 @@ def _prune_gla_bwd_configs(configs, nargs, **kwargs):
         if (c.kwargs['BK'] < K or c.kwargs['BK'] == min_bk)
         and (c.kwargs['BV'] < V or c.kwargs['BV'] == min_bv)
     ]
+
+
+def _prune_gla_bwd_inter_configs(configs, nargs, **kwargs):
+    configs = _prune_gla_bwd_configs(configs, nargs, **kwargs)
+    args = {**(nargs or {}), **kwargs}
+    if IS_NVIDIA_HOPPER and TRITON_ABOVE_3_6_0 and not TRITON_ABOVE_3_8_0 and args['STATE_V_FIRST']:
+        # avoid a Hopper ptxas WGMMA miscompile: https://github.com/triton-lang/triton/issues/11366
+        configs = [c for c in configs if c.kwargs['BK'] != 32 or c.num_warps != 4]
+    return configs
 
 
 @triton.heuristics({
@@ -68,7 +84,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_inter(
     NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_c, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    i_t, i_c, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     i_i, i_j = i_c // NC, i_c % NC
     if IS_VARLEN:
@@ -148,7 +164,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    i_t, i_i, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     i_j = i_i
     if IS_VARLEN:
@@ -225,7 +241,8 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_split(
     NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_k, i_tc, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    i_k, i_tc = unflatten_program_id(tl.cdiv(K, BK))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     i_t, i_i = (i_tc // NC).to(tl.int64), i_tc % NC
     i_j = i_i
@@ -301,7 +318,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_merge(
     NK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_c, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    i_t, i_c, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
@@ -365,7 +382,8 @@ def chunk_gla_fwd_kernel_o(
     IS_VARLEN: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2)
+    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -398,7 +416,7 @@ def chunk_gla_fwd_kernel_o(
     m_t = o_t < T
     m_v = o_v < V
     m_tv = m_t[:, None] & m_v[None, :]
-    m_A = m_t[:, None] & (o_i[None, :] < BT)
+    m_A = m_t[:, None] & m_s
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
@@ -431,8 +449,7 @@ def chunk_gla_fwd_kernel_o(
     # [BT, BV]
     b_v = tl.load(p_v, mask=m_tv, other=0.0)
     # [BT, BT]
-    b_A = tl.load(p_A, mask=m_A, other=0.0)
-    b_A = tl.where(m_s, b_A, 0.).to(b_v.dtype)
+    b_A = tl.load(p_A, mask=m_A, other=0.0).to(b_v.dtype)
     b_o = tl.dot(b_A, b_v, b_o)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_tv)
 
@@ -468,7 +485,8 @@ def chunk_gla_bwd_kernel_intra(
     NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_kc, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_kc, i_t = unflatten_program_id(tl.cdiv(K, BK) * NC)
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     i_k, i_i = i_kc // NC, i_kc % NC
     if IS_VARLEN:
@@ -675,7 +693,8 @@ def chunk_gla_bwd_kernel_dv(
     IS_VARLEN: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_v, i_t = unflatten_program_id(tl.cdiv(V, BV))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_tg = i_t
@@ -744,8 +763,8 @@ def chunk_gla_bwd_kernel_dv(
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=['BT', 'STATE_V_FIRST', 'K', 'V'],
-    prune_configs_by={'early_config_prune': _prune_gla_bwd_configs},
+    key=['H', 'K', 'V', 'BT', 'IS_VARLEN', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_gla_bwd_inter_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -775,7 +794,8 @@ def chunk_gla_bwd_kernel_inter(
     IS_VARLEN: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
 ):
-    i_k, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_k, i_t = unflatten_program_id(tl.cdiv(K, BK))
+    i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_tg = i_t
@@ -868,7 +888,7 @@ def chunk_gla_bwd_kernel_inter(
     tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_tk)
 
 
-@dispatch('gla')
+@dispatch
 def chunk_gla_fwd_intra_gk(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -930,7 +950,7 @@ def chunk_gla_fwd_intra_gk(
         NK = triton.cdiv(K, BK)
         A_intra = q.new_empty(NK, B, T, H, BC, dtype=torch.float)
 
-        grid = (NK, NT * NC, B * H)
+        grid = (NK * NT * NC, B * H)
         chunk_gla_fwd_A_kernel_intra_sub_intra_split[grid](
             q=q,
             k=k,
@@ -965,7 +985,7 @@ def chunk_gla_fwd_intra_gk(
     return A
 
 
-@dispatch('gla')
+@dispatch
 def chunk_gla_fwd_o_gk(
     q: torch.Tensor,
     v: torch.Tensor,
@@ -986,9 +1006,10 @@ def chunk_gla_fwd_o_gk(
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    # Please ensure zeros, since vllm will use padding v
-    o = torch.zeros_like(v)
-    def grid(meta): return (triton.cdiv(V, meta['BV']), NT, B * HV)
+    # varlen calls keep zeros: vllm pads v, and the graph path skips padding chunks;
+    # otherwise the kernel writes every element of o
+    o = torch.zeros_like(v) if cu_seqlens is not None else torch.empty_like(v)
+    def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * HV)
     chunk_gla_fwd_kernel_o[grid](
         q=q,
         v=v,
@@ -1011,7 +1032,7 @@ def chunk_gla_fwd_o_gk(
     return o
 
 
-@dispatch('gla')
+@dispatch
 def chunk_gla_bwd_dA(
     v: torch.Tensor,
     do: torch.Tensor,
@@ -1026,7 +1047,7 @@ def chunk_gla_bwd_dA(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    BV = min(64, triton.next_power_of_2(V))
+    BV = min(64, max(16, triton.next_power_of_2(V)))
 
     dA = v.new_empty(B, T, H, BT, dtype=torch.float)
     grid = (NT, B * H)
@@ -1046,7 +1067,7 @@ def chunk_gla_bwd_dA(
     return dA
 
 
-@dispatch('gla')
+@dispatch
 def chunk_gla_bwd_dv(
     k: torch.Tensor,
     g: torch.Tensor,
@@ -1066,7 +1087,7 @@ def chunk_gla_bwd_dv(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     dv = torch.empty_like(do)
-    def grid(meta): return (triton.cdiv(V, meta['BV']), NT, B * H)
+    def grid(meta): return (triton.cdiv(V, meta['BV']) * NT, B * H)
     chunk_gla_bwd_kernel_dv[grid](
         k=k,
         g=g,
@@ -1086,7 +1107,7 @@ def chunk_gla_bwd_dv(
     return dv
 
 
-@dispatch('gla')
+@dispatch
 def chunk_gla_bwd_dqk_intra(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1099,7 +1120,7 @@ def chunk_gla_bwd_dqk_intra(
     B, T, H, K = q.shape
     BT = chunk_size
     BC = min(16, BT)
-    BK = min(64, triton.next_power_of_2(K))
+    BK = min(64, max(16, triton.next_power_of_2(K)))
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
@@ -1109,7 +1130,7 @@ def chunk_gla_bwd_dqk_intra(
 
     dq = torch.empty_like(q, dtype=torch.float)
     dk = torch.empty_like(k, dtype=torch.float)
-    grid = (NK * NC, NT, B * H)
+    grid = (NK * NC * NT, B * H)
     chunk_gla_bwd_kernel_intra[grid](
         q=q,
         k=k,
@@ -1130,7 +1151,7 @@ def chunk_gla_bwd_dqk_intra(
     return dq, dk
 
 
-@dispatch('gla')
+@dispatch
 def chunk_gla_bwd_dqkg(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1157,7 +1178,7 @@ def chunk_gla_bwd_dqkg(
     dg = torch.empty_like(g)
     dq2 = torch.empty_like(dq)
     dk2 = torch.empty_like(dk)
-    def grid(meta): return (triton.cdiv(K, meta['BK']), NT, B * H)
+    def grid(meta): return (triton.cdiv(K, meta['BK']) * NT, B * H)
     chunk_gla_bwd_kernel_inter[grid](
         q=q,
         k=k,
@@ -1218,6 +1239,7 @@ def chunk_gla_fwd(
         chunk_size=chunk_size,
         states_in_fp32=False,
         state_v_first=state_v_first,
+        chunk_indices=chunk_indices,
     )
 
     # the intra A is kept in fp32
@@ -1284,6 +1306,7 @@ def chunk_gla_bwd(
             chunk_size=chunk_size,
             states_in_fp32=True,
             state_v_first=state_v_first,
+            chunk_indices=chunk_indices,
         )
     dh, dh0 = chunk_bwd_dh(
         q=q,
@@ -1300,6 +1323,7 @@ def chunk_gla_bwd(
         chunk_size=chunk_size,
         states_in_fp32=True,
         state_v_first=state_v_first,
+        chunk_indices=chunk_indices,
     )
 
     dv = chunk_gla_bwd_dv(
@@ -1367,6 +1391,7 @@ class ChunkGLAFunction(torch.autograd.Function):
         state_v_first,
         cu_seqlens,
         cu_seqlens_cpu,
+        return_intermediate_states,
     ):
         chunk_size = min(64, max(16, triton.next_power_of_2(q.shape[1])))
         if cu_seqlens is not None:
@@ -1378,7 +1403,7 @@ class ChunkGLAFunction(torch.autograd.Function):
         else:
             chunk_indices = None
 
-        g_cumsum, A, _, ht, o = chunk_gla_fwd(
+        g_cumsum, A, h, ht, o = chunk_gla_fwd(
             q=q,
             k=k,
             v=v,
@@ -1387,11 +1412,13 @@ class ChunkGLAFunction(torch.autograd.Function):
             scale=scale,
             initial_state=initial_state,
             output_final_state=output_final_state,
+            state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
-            state_v_first=state_v_first,
         )
+        if return_intermediate_states:
+            return o, ht, h
         # recompute g_cumsum in bwd pass
         if g.dtype != torch.float:
             g_cumsum = None
@@ -1416,17 +1443,17 @@ class ChunkGLAFunction(torch.autograd.Function):
             g=g,
             g_cumsum=g_cumsum,
             scale=scale,
+            initial_state=initial_state,
             h=None,
             A=A,
-            initial_state=initial_state,
             do=do,
             dht=dht,
+            state_v_first=ctx.state_v_first,
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
-            state_v_first=ctx.state_v_first,
         )
-        return dq.to(q), dk.to(k), dv.to(v), dg, None, dh0, None, None, None, None
+        return dq.to(q), dk.to(k), dv.to(v), dg, None, dh0, None, None, None, None, None
 
 
 @torch.compiler.disable
@@ -1441,7 +1468,8 @@ def chunk_gla(
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_intermediate_states: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     r"""
     Args:
         q (torch.Tensor):
@@ -1468,6 +1496,9 @@ def chunk_gla(
         cu_seqlens (torch.LongTensor):
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API.
+        return_intermediate_states (bool, Optional):
+            Return the recurrent state entering each chunk as a third output.
+            Requires `torch.no_grad()` or `torch.inference_mode()`; backward is unsupported. Default: `False`.
 
     Returns:
         o (torch.Tensor):
@@ -1475,6 +1506,13 @@ def chunk_gla(
         final_state (torch.Tensor):
             Final state of shape `[N, H, K, V]` (or `[N, H, V, K]` if `state_v_first=True`)
             if `output_final_state=True` else `None`.
+        h (torch.Tensor):
+            Returned only when `return_intermediate_states=True`, with shape `[B, NT, H, K, V]`
+            (or `[B, NT, H, V, K]` if `state_v_first=True`) and dtype `k.dtype`.
+            Each entry is the state before its chunk; the first entry is the initial state or zero.
+            The chunk size is `min(64, max(16, next_power_of_2(T)))` and `NT = ceil(T / chunk_size)`.
+            For variable-length inputs, `B=1` and `NT` is the sum of per-sequence chunk counts,
+            with entries ordered by sequence and then chunk. The final state is returned separately.
 
     Examples::
         >>> import torch
@@ -1504,6 +1542,8 @@ def chunk_gla(
             cu_seqlens=cu_seqlens
         )
     """
+    if return_intermediate_states:
+        assert not torch.is_grad_enabled(), "return_intermediate_states requires gradients to be disabled"
     if cu_seqlens is not None:
         if q.shape[0] != 1:
             raise ValueError(
@@ -1521,7 +1561,7 @@ def chunk_gla(
         assert initial_state.dtype == torch.float32, "initial_state must be in float32."
     assert q.shape == k.shape == g.shape, "q, k, g must have the same shape."
     assert v.shape == (*q.shape[:3], v.shape[-1]), "v must be of shape (batch size, seq len, num of head, head dim)."
-    o, final_state = ChunkGLAFunction.apply(
+    return ChunkGLAFunction.apply(
         q,
         k,
         v,
@@ -1532,5 +1572,5 @@ def chunk_gla(
         state_v_first,
         cu_seqlens,
         cu_seqlens_cpu,
+        return_intermediate_states,
     )
-    return o, final_state

@@ -123,7 +123,6 @@ def _make_inputs(B, T, H, HV, K, V, BT, dtype, state_v_first):
     v_new = torch.randn(B, T, HV, V, dtype=dtype) * 0.2
     g = -torch.rand(B, T, HV, K, dtype=torch.float32) * 0.5
     beta = torch.rand(B, T, HV, dtype=torch.float32) * 0.5
-    # Unit lower-triangular A per chunk
     A_raw = torch.randn(B, NT, HV, BT, BT, dtype=torch.float32) * 0.05
     eye = torch.eye(BT, dtype=torch.float32)
     A_chunks = torch.tril(A_raw, diagonal=-1) + eye
@@ -191,10 +190,10 @@ def test_wy_bwd_cube_npu_bf16_accuracy():
 
 def test_wy_cube_env_toggle(monkeypatch):
     monkeypatch.delenv("FLA_NPU_KDA_WY_CUBE", raising=False)
-    assert use_wy_cube_npu() is True
-    monkeypatch.setenv("FLA_NPU_KDA_WY_CUBE", "0")
-    assert use_wy_cube_npu() is False
-    monkeypatch.setenv("FLA_NPU_KDA_WY_CUBE", "false")
     assert use_wy_cube_npu() is False
     monkeypatch.setenv("FLA_NPU_KDA_WY_CUBE", "1")
     assert use_wy_cube_npu() is True
+    monkeypatch.setenv("FLA_NPU_KDA_WY_CUBE", "true")
+    assert use_wy_cube_npu() is True
+    monkeypatch.setenv("FLA_NPU_KDA_WY_CUBE", "0")
+    assert use_wy_cube_npu() is False

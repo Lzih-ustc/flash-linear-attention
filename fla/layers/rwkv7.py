@@ -18,7 +18,7 @@ from torch.nn import functional as F
 from fla.layers.rwkv6 import LoRA
 from fla.layers.utils import get_layer_cache, update_layer_cache
 from fla.modules import GroupNorm
-from fla.modules.l2norm import l2_norm
+from fla.modules.norm.l2norm import l2_norm
 from fla.modules.token_shift import token_shift
 from fla.ops.rwkv7 import chunk_rwkv7, fused_mul_recurrent_rwkv7
 from fla.ops.rwkv7.fused_addcmul import fused_addcmul_rwkv7
@@ -26,7 +26,7 @@ from fla.ops.rwkv7.fused_k_update import fused_k_rwkv7
 from fla.ops.rwkv7.gate_output_correction import gate_output_correction
 
 if TYPE_CHECKING:
-    from fla.models.utils import Cache
+    from fla.models.cache_utils import Cache
 
 
 class RWKV7Attention(nn.Module):
@@ -163,7 +163,7 @@ class RWKV7Attention(nn.Module):
 
         # Initialize only when we're processing the RWKV7Attention module itself
         if isinstance(module, RWKV7Attention) and self.layer_idx is not None:
-            ratio_0_to_1 = self.layer_idx / (self.num_hidden_layers - 1)  # 0 to 1
+            ratio_0_to_1 = self.layer_idx / max(self.num_hidden_layers - 1, 1)  # 0 to 1
             ratio_1_to_almost0 = 1.0 - (self.layer_idx / self.num_hidden_layers)  # 1 to ~0
 
             # Create position-based initialization tensor
@@ -198,8 +198,15 @@ class RWKV7Attention(nn.Module):
 
             # v0 initialization - ones (for non-first layers)
             if self.layer_idx != 0:
+                if self.value_dim == self.hidden_size:
+                    v_linear = linear
+                else:
+                    v_linear = torch.zeros(self.value_dim, device=self.x_r.device)
+                    for n in range(self.value_dim):
+                        v_linear[n] = n / max(self.value_dim - 1, 1) - 0.5
                 self.v_lora._initialize_weights(self.v_lora)
-                self.v_lora.set_bias_value(0.73 - linear*0.4)
+                self.v_lora.set_bias_value(0.73 - v_linear*0.4)
+                del v_linear
 
             # Initialize GroupNorm
             self.g_norm.weight.data[:] = ((self.layer_idx + 1) / self.num_hidden_layers) ** 0.7
@@ -217,10 +224,9 @@ class RWKV7Attention(nn.Module):
 
     @staticmethod
     def _orthogonal_init(weight, gain=1.0):
-        oringinal_dtype = weight.dtype
-        weight = weight.float()
-        nn.init.orthogonal_(weight, gain=gain)
-        weight = weight.to(oringinal_dtype)
+        float_weight = weight.float()
+        nn.init.orthogonal_(float_weight, gain=gain)
+        weight.copy_(float_weight)
 
     def forward(
         self,

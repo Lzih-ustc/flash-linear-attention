@@ -27,7 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.ops.utils.op import exp
+from fla.ops.utils.op import exp, unflatten_program_id
 from fla.utils import autotune_cache_kwargs, input_guard
 
 
@@ -62,7 +62,8 @@ def chunk_hgrn_fwd_kernel_h(
     BD: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
 ):
-    i_d, i_t, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    i_d, i_t = unflatten_program_id(tl.cdiv(D, BD))
+    i_b = tl.program_id(1).to(tl.int64)
     o_d = i_d * BD + tl.arange(0, BD)
     mask = o_d < D
 
@@ -103,11 +104,13 @@ def chunk_hgrn_fwd_kernel_o(
     BT: tl.constexpr,
     BD: tl.constexpr,
 ):
-    i_d, i_b = tl.program_id(0), tl.program_id(1).to(tl.int64)
+    i_d, i_b = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     o_d = i_d * BD + tl.arange(0, BD)
     mask = o_d < D
 
     for i_t in range(1, tl.cdiv(T, BT)):
+        # The carry row was stored by other warps in the previous iteration.
+        tl.debug_barrier()
         o_t = (i_t * BT).to(tl.int64) + tl.arange(0, BT)
         m_g = (o_t[:, None] < T) & mask[None, :]
         p_gc = gc + i_b * s_b + o_t[:, None] * s_t + o_d[None, :] * s_d
@@ -142,11 +145,12 @@ def chunk_hgrn_bwd_kernel_h(
     BT: tl.constexpr,
     BD: tl.constexpr,
 ):
-    i_d, i_t, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    i_d, i_t = unflatten_program_id(tl.cdiv(D, BD))
+    i_b = tl.program_id(1).to(tl.int64)
     o_d = i_d * BD + tl.arange(0, BD)
     mask = o_d < D
     BC = min(BT, T - i_t * BT)
-    NT = tl.num_programs(1)
+    NT = tl.cdiv(T, BT)
 
     p_g = g + (i_b * T + i_t * BT + BC - 1) * D + o_d
     p_gc = gc + (i_b * T + i_t * BT + BC - 1) * D + o_d
@@ -192,11 +196,13 @@ def chunk_hgrn_bwd_kernel_o(
     BT: tl.constexpr,
     BD: tl.constexpr,
 ):
-    i_d, i_b = tl.program_id(0), tl.program_id(1).to(tl.int64)
+    i_d, i_b = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     o_d = i_d * BD + tl.arange(0, BD)
     mask = o_d < D
 
     for i_t in range(tl.cdiv(T, BT) - 1, -1, -1):
+        # The carry row was stored by other warps in the previous iteration.
+        tl.debug_barrier()
         o_t = (i_t * BT).to(tl.int64) + tl.arange(0, BT)
         o_to = (i_t * BT - 1).to(tl.int64) + tl.arange(0, BT)
         m_g = (o_t[:, None] < T) & mask[None, :]
@@ -233,17 +239,16 @@ class ChunkHGRNFunction(torch.autograd.Function):
 
         gc = torch.empty_like(g, dtype=torch.float)
         o = torch.empty_like(x, dtype=torch.float)
-        def grid(meta): return (triton.cdiv(D, meta['BD']), triton.cdiv(T, meta['BT']), B)
-        chunk_hgrn_fwd_kernel_h[grid](
-            x, g, gc, o, initial_state,
-            T=T, D=D, BT=BT,
-            USE_INITIAL_STATE=initial_state is not None,
-        )
+        def grid(meta): return (triton.cdiv(D, meta['BD']) * triton.cdiv(T, meta['BT']), B)
+        chunk_hgrn_fwd_kernel_h[grid](x, g, gc, o, initial_state, T=T, D=D, BT=BT, USE_INITIAL_STATE=initial_state is not None)
         def grid(meta): return (triton.cdiv(D, meta['BD']), B)
         chunk_hgrn_fwd_kernel_o[grid](
             gc, o,
             o.stride(-3), o.stride(-2), o.stride(-1),
-            T=T, D=D, BT=BT, BD=BD,
+            T=T,
+            D=D,
+            BT=BT,
+            BD=BD,
             num_warps=num_warps,
         )
         final_state = None
@@ -260,27 +265,33 @@ class ChunkHGRNFunction(torch.autograd.Function):
         B, T, D = do.shape
         BT, BD = 128, min(64, triton.next_power_of_2(D))
         num_warps = 8 if BD == 64 else 4
+        if dht is not None:
+            # the final state is o[:, -1], so its gradient flows in through the last output
+            do = do.to(torch.float, copy=True)
+            do[:, -1] += dht
 
         gc = torch.empty_like(g, dtype=torch.float)
         dx = torch.empty_like(o, dtype=torch.float)
-        def grid(meta): return (triton.cdiv(D, meta['BD']), triton.cdiv(T, meta['BT']), B)
-        chunk_hgrn_bwd_kernel_h[grid](
-            g, gc, dx, do,
-            T=T, D=D, BT=BT,
-        )
+        def grid(meta): return (triton.cdiv(D, meta['BD']) * triton.cdiv(T, meta['BT']), B)
+        chunk_hgrn_bwd_kernel_h[grid](g, gc, dx, do, T=T, D=D, BT=BT)
 
         dg = torch.empty_like(g, dtype=torch.float)
         def grid(meta): return (triton.cdiv(D, meta['BD']), B)
         chunk_hgrn_bwd_kernel_o[grid](
             g, gc, o, dx, dg,
             o.stride(-3), o.stride(-2), o.stride(-1),
-            T=T, D=D, BT=BT, BD=BD,
+            T=T,
+            D=D,
+            BT=BT,
+            BD=BD,
             num_warps=num_warps,
         )
+        dh0 = None
         if initial_state is not None:
             dg[:, 0] = (initial_state * dx[:, 0] * g[:, 0].float().exp()).to(dg.dtype)
+            dh0 = (dx[:, 0] * g[:, 0].float().exp()).to(initial_state.dtype)
 
-        return dx.to(o.dtype), dg, None, None
+        return dx.to(o.dtype), dg, dh0, None
 
 
 @torch.compiler.disable

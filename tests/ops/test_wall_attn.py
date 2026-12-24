@@ -13,7 +13,7 @@ import torch
 
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.cumsum import chunk_global_cumsum
-from fla.ops.wall_attn import build_wall_kv_cache, naive_wall_attn, parallel_wall_attn, parallel_wall_attn_decode
+from fla.ops.wall_attn import build_wall_kv_cache, naive_wall_attn, parallel_wall_attn, parallel_wall_attn_decoding
 from fla.utils import assert_close, device
 
 # Wall's log-space `R` factoring and the gate-gradient reverse-cumsum are sensitive
@@ -181,6 +181,48 @@ def test_backward_matches_eager_reference(B: int, T: int, H: int, HQ: int, K: in
     assert_close("dv", v2.grad, v.grad, RTOL_GRAD)
     # The reference does not backprop through `g` (chunk_global_cumsum); the wall
     # `dg` is validated separately in `test_g_gradient_matches_finite_differences`.
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize('diag_bf16', [False, True], ids=['diag_fp32', 'diag_bf16'])
+@pytest.mark.parametrize(
+    ('lengths', 'window_size'),
+    [
+        pytest.param([1024], None, id='aligned'),
+        pytest.param([1025], None, id='dense_tail'),
+        pytest.param([17, 1025], None, id='packed_tail'),
+        pytest.param([1025], 128, id='windowed_tail'),
+    ],
+)
+def test_backward_dkv_partial_tail_strong_decay(dtype, diag_bf16, lengths, window_size, monkeypatch):
+    monkeypatch.setattr('fla.ops.wall_attn.parallel._DKV_DIAG_BF16', diag_bf16)
+    monkeypatch.setattr('fla.ops.wall_attn.backends.triton_ascend.parallel._DKV_DIAG_BF16', diag_bf16)
+    torch.manual_seed(42)
+    T = sum(lengths)
+    K = V = 32
+    q = torch.randn(1, T, 1, K, device=device, dtype=dtype).requires_grad_()
+    k = torch.randn_like(q).requires_grad_()
+    v = torch.randn(1, T, 1, V, device=device, dtype=dtype).requires_grad_()
+    g = torch.full(q.shape, -0.1, device=device, dtype=torch.float32).requires_grad_()
+    cu_seqlens = None
+    if len(lengths) > 1:
+        cu_seqlens = torch.tensor([0, *lengths], device=device, dtype=torch.long).cumsum(0)
+
+    q_ref, k_ref, v_ref = [x.detach().clone().requires_grad_(dtype == torch.float32) for x in (q, k, v)]
+    kwargs = dict(scale=K**-0.5, window_size=window_size, cu_seqlens=cu_seqlens)
+    o = parallel_wall_attn(q, k, v, g, **kwargs)
+    grad_output = torch.randn_like(o)
+    o.backward(grad_output)
+    for name, value in [('o', o), ('dq', q.grad), ('dk', k.grad), ('dv', v.grad), ('dg', g.grad)]:
+        assert torch.isfinite(value).all(), f'{name} must remain finite under strong tail decay'
+
+    ref = naive_wall_attn(q_ref, k_ref, v_ref, g.detach(), **kwargs)
+    assert_close(' o', ref, o, RTOL_FWD)
+    # the existing gradient error budget is defined for fp32 inputs.
+    if dtype == torch.float32:
+        ref.backward(grad_output.float())
+        for name, expected, actual in [('dq', q_ref.grad, q.grad), ('dk', k_ref.grad, k.grad), ('dv', v_ref.grad, v.grad)]:
+            assert_close(name, expected, actual, RTOL_GRAD)
 
 
 def test_backward_value_split_matches_single_tile(monkeypatch):
@@ -354,60 +396,73 @@ def test_scalar_gate_gradient_finite_differences():
     assert_close("dg_scalar", dgs_fd, dgs_ana, RTOL_FD)
 
 
-def _decode_at(t, q, k, v, P, scale, C, *, g_scalar_cumsum=None):
-    """Decode at position `t` with the cache truncated to [0, t].
-
-    Decode has no intra-cache causal mask (the query is assumed to come after
-    everything in the cache), so we truncate the cache to the current position.
-    """
+def _decode_at(t, q, k, v, P, scale, C, *, T_q=1, g_scalar_cumsum=None, window_size=None):
+    """Decode the last `T_q` queries of the cache ending at position `t`."""
     k_c = k[:, : t + 1].contiguous()
     v_c = v[:, : t + 1].contiguous()
     P_c = P[:, : t + 1].contiguous()
     gsc = g_scalar_cumsum[:, : t + 1].contiguous() if g_scalar_cumsum is not None else None
 
-    k_tilde, r_cache = build_wall_kv_cache(k_c, P_c, chunk_size=C)
-    o_dec, _ = parallel_wall_attn_decode(
-        q=q[:, t: t + 1].contiguous(),
+    k_tilde, r_cache = build_wall_kv_cache(k=k_c, g_cumsum=P_c, chunk_size=C)
+    o_dec, _ = parallel_wall_attn_decoding(
+        q=q[:, t + 1 - T_q: t + 1].contiguous(),
         v=v_c,
-        p_curr=P[:, t: t + 1].contiguous(),
+        p_curr=P[:, t + 1 - T_q: t + 1].contiguous(),
         k_tilde=k_tilde,
         r_cache=r_cache,
         sink_bias=None,
         scale=scale,
         cache_chunk_size=C,
         g_scalar_cumsum=gsc,
+        window_size=window_size,
     )
     return o_dec
 
 
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
-    ('B', 'T', 'H', 'HQ', 'K', 'V', 'C'),
+    ('B', 'T', 'T_q', 'H', 'HQ', 'K', 'V', 'C', 'window_size'),
     [
-        pytest.param(*test, id="B{}-T{}-H{}-HQ{}-K{}-V{}-C{}".format(*test))
+        pytest.param(*test, id="B{}-T{}-Tq{}-H{}-HQ{}-K{}-V{}-C{}-W{}".format(*test))
         for test in [
-            (1, 256, 4, 4, 64, 64, 64),   # MHA
-            (1, 256, 2, 8, 64, 64, 64),   # GQA, G=4
-            (2, 128, 1, 2, 32, 32, 32),   # small
-            (1, 128, 1, 2, 32, 320, 32),  # split value dimension
+            (1, 256, 1, 4, 4, 64, 64, 64, None),
+            (1, 256, 1, 2, 8, 64, 64, 64, None),
+            (2, 128, 1, 1, 2, 32, 32, 32, None),
+            (1, 128, 1, 1, 2, 32, 320, 32, None),
+            (2, 160, 5, 2, 4, 64, 64, 32, None),
+            (2, 160, 48, 2, 4, 64, 64, 32, None),
+            (2, 160, 5, 2, 4, 64, 64, 32, 32),
+            (2, 160, 48, 2, 4, 64, 64, 32, 32),
+            (2, 161, 33, 2, 4, 64, 64, 32, 17),
         ]
     ],
 )
-def test_decode_matches_training_forward(dtype, B: int, T: int, H: int, HQ: int, K: int, V: int, C: int):
-    """Decode at position t reproduces the training forward output at that row."""
-    torch.manual_seed(0)
+def test_decode_matches_training_forward(
+    B: int,
+    T: int,
+    T_q: int,
+    H: int,
+    HQ: int,
+    K: int,
+    V: int,
+    C: int,
+    window_size: int | None,
+    dtype: torch.dtype,
+):
+    """Cached continuation matches the corresponding training forward outputs."""
+    torch.manual_seed(42)
     scale = K**-0.5
     q = torch.randn(B, T, HQ, K, device=device, dtype=dtype)
     k = torch.randn(B, T, H, K, device=device, dtype=dtype)
     v = torch.randn(B, T, H, V, device=device, dtype=dtype)
     g = log_decay(B, T, HQ, K, dtype=dtype)
 
-    o_ref = parallel_wall_attn(q, k, v, g, scale=scale)
+    o_ref = parallel_wall_attn(q=q, k=k, v=v, g=g, scale=scale, window_size=window_size)
     P = chunk_global_cumsum(g, scale=RCP_LN2)
 
     for t in (T - 1, (T // 2 // C) * C + C - 1):
-        o_dec = _decode_at(t, q, k, v, P, scale, C)
-        assert_close("o_dec", o_ref[:, t: t + 1], o_dec, RTOL_DECODE)
+        o_dec = _decode_at(t=t, q=q, k=k, v=v, P=P, scale=scale, C=C, T_q=T_q, window_size=window_size)
+        assert_close("o_dec", o_ref[:, t + 1 - T_q: t + 1], o_dec, RTOL_DECODE)
 
 
 def test_decode_matches_training_forward_long():
@@ -430,9 +485,11 @@ def test_decode_matches_training_forward_long():
     assert_close("o_dec_long", o_ref[:, t: t + 1], o_dec, RTOL_DECODE)
 
 
-def test_decode_with_scalar_gate():
+@pytest.mark.parametrize('T_q', [1, 5, 48], ids=["Tq1", "Tq5", "Tq48"])
+@pytest.mark.parametrize('window_size', [None, 32], ids=["full", "windowed"])
+def test_decode_with_scalar_gate(window_size: int | None, T_q: int):
     """Wall + FoX-style scalar gate: decode matches training forward."""
-    torch.manual_seed(2)
+    torch.manual_seed(42)
     dtype = torch.float32
     B, T, H, HQ, K, V, C = 1, 256, 2, 4, 64, 64, 64
     scale = K**-0.5
@@ -442,13 +499,13 @@ def test_decode_with_scalar_gate():
     g = log_decay(B, T, HQ, K, dtype=dtype)
     g_scalar = log_decay(B, T, HQ, dtype=dtype)
 
-    o_ref = parallel_wall_attn(q, k, v, g, scale=scale, g_scalar=g_scalar)
+    o_ref = parallel_wall_attn(q=q, k=k, v=v, g=g, scale=scale, g_scalar=g_scalar, window_size=window_size)
     P = chunk_global_cumsum(g, scale=RCP_LN2)
     c = chunk_global_cumsum(g_scalar, scale=RCP_LN2)
 
     t = T - 1
-    o_dec = _decode_at(t, q, k, v, P, scale, C, g_scalar_cumsum=c)
-    assert_close("o_dec_scalar", o_ref[:, t: t + 1], o_dec, RTOL_DECODE)
+    o_dec = _decode_at(t=t, q=q, k=k, v=v, P=P, scale=scale, C=C, T_q=T_q, g_scalar_cumsum=c, window_size=window_size)
+    assert_close("o_dec_scalar", o_ref[:, t + 1 - T_q: t + 1], o_dec, RTOL_DECODE)
 
 
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
@@ -498,7 +555,7 @@ def test_decode_streaming_matches_full_forward(dtype):
 
         T_kv = t + 1
         NC_t = (T_kv + C - 1) // C
-        o_t, _ = parallel_wall_attn_decode(
+        o_t, _ = parallel_wall_attn_decoding(
             q=q[:, t: t + 1].contiguous(),
             v=v_buf[:, :T_kv].contiguous(),
             p_curr=P[:, t: t + 1].contiguous(),
@@ -523,3 +580,70 @@ def test_decode_cache_layout_shapes():
         NC = (T + C - 1) // C
         assert k_tilde.shape == (B, T, HQ, K)
         assert r_cache.shape == (B, NC, HQ, K)
+
+
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize('T_q', [1, 5], ids=['Tq1', 'Tq5'])
+@pytest.mark.parametrize('window_size', [None, 16], ids=['full', 'windowed'])
+def test_decode_noncontiguous_strides(dtype: torch.dtype, T_q: int, window_size: int | None):
+    """Sliced static KV-cache views and transposed query/cache views must match contiguous inputs."""
+    torch.manual_seed(42)
+    B, T_kv, max_seq, H, HQ, K, V, C = 2, 32, 128, 2, 4, 64, 64, 16
+    NC = T_kv // C
+    scale = K ** -0.5
+
+    # Transposed [B, HQ, T_q, K].transpose(1, 2) views (stride(-1) == 1, non-contiguous dims 1 & 2)
+    q = torch.randn(B, HQ, T_q, K, device=device, dtype=dtype).transpose(1, 2)
+    p_curr = -torch.rand(B, HQ, T_q, K, device=device, dtype=dtype).transpose(1, 2)
+    # Pre-allocated static KV-cache buffers sliced along the sequence dim (non-contiguous batch stride, PACKED_SEQ=True)
+    v_buf = torch.randn(B, max_seq, H, V, device=device, dtype=dtype)
+    kt_buf = torch.randn(B, max_seq, HQ, K, device=device, dtype=dtype)
+    r_buf = -torch.rand(B, max_seq // C, HQ, K, device=device, dtype=dtype)
+    p_all = -torch.rand(B, max_seq, HQ, K, device=device, dtype=dtype)
+    gs_buf = -torch.rand(B, max_seq, HQ, device=device, dtype=torch.float32)
+    sink_buf = torch.randn(2 * HQ, device=device, dtype=torch.float32)
+
+    v_slice = v_buf[:, :T_kv]
+    kt_slice = kt_buf[:, :T_kv]
+    r_packed_slice = r_buf[:, :NC]
+    r_strided_slice = p_all[:, :T_kv:C]
+    gs_slice = gs_buf[:, :T_kv]
+    sink_slice = sink_buf[::2]
+
+    # Exercise both PACKED_SEQ=True (sliced static cache) and PACKED_SEQ=False (strided chunk/transposed KV)
+    kt_transposed = kt_slice.transpose(1, 2).contiguous().transpose(1, 2)
+    v_transposed = v_slice.transpose(1, 2).contiguous().transpose(1, 2)
+
+    cases = [
+        (kt_slice, v_slice, r_packed_slice, gs_slice),
+        (kt_slice, v_slice, r_packed_slice, None),
+        (kt_transposed, v_transposed, r_strided_slice, gs_slice),
+    ]
+    for kt_in, v_in, r_in, gs_in in cases:
+        out_ref, lse_ref = parallel_wall_attn_decoding(
+            q=q.contiguous(),
+            v=v_in.contiguous(),
+            p_curr=p_curr.contiguous(),
+            k_tilde=kt_in.contiguous(),
+            r_cache=r_in.contiguous(),
+            sink_bias=sink_slice.contiguous(),
+            scale=scale,
+            cache_chunk_size=C,
+            g_scalar_cumsum=None if gs_in is None else gs_in.contiguous(),
+            window_size=window_size,
+        )
+        out_strided, lse_strided = parallel_wall_attn_decoding(
+            q=q,
+            v=v_in,
+            p_curr=p_curr,
+            k_tilde=kt_in,
+            r_cache=r_in,
+            sink_bias=sink_slice,
+            scale=scale,
+            cache_chunk_size=C,
+            g_scalar_cumsum=gs_in,
+            window_size=window_size,
+        )
+
+        torch.testing.assert_close(out_strided, out_ref, rtol=0, atol=0)
+        torch.testing.assert_close(lse_strided, lse_ref, rtol=0, atol=0)

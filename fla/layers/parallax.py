@@ -17,14 +17,14 @@ import torch.nn as nn
 from einops import rearrange
 from transformers.utils import logging
 
-from fla.layers.utils import pad_input, unpad_input
+from fla.layers.utils import get_layer_cache, pad_input, unpad_input
 from fla.modules import RMSNorm, RotaryEmbedding
 from fla.ops.parallax import parallel_parallax
 from fla.ops.parallax.decode import parallax_decode, parallax_decode_one_step
 from fla.ops.utils.index import prepare_lens_from_mask
 
 if TYPE_CHECKING:
-    from fla.models.utils import Cache
+    from fla.models.cache_utils import Cache
 
 logger = logging.get_logger(__name__)
 
@@ -140,10 +140,9 @@ class Parallax(nn.Module):
         if past_key_values is not None:
             seqlen_offset = past_key_values.get_seq_length(self.layer_idx)
             max_seqlen = q_len + seqlen_offset
-            if attention_mask is not None:
+            if cu_seqlens is None and attention_mask is not None:
                 # account for left-padding when indexing rotary positions
                 seqlen_offset = seqlen_offset + prepare_lens_from_mask(attention_mask) - attention_mask.shape[-1]
-                max_seqlen = q_len + seqlen_offset.max().item()
         if self.max_position_embeddings is not None:
             max_seqlen = max(max_seqlen, self.max_position_embeddings)
         # rope on q, k and r; `r` shares q's positions (same cos/sin), then is rotated alone.
@@ -152,22 +151,40 @@ class Parallax(nn.Module):
 
         if past_key_values is not None:
             cache_has_content = past_key_values.get_seq_length(self.layer_idx) > 0
+            attn_state = (k.flatten(-2, -1), v.flatten(-2, -1))
+            last_state = get_layer_cache(self, past_key_values) if cache_has_content else None
+            cached_attn_state = last_state.get('attn_state') if last_state is not None else None
             k_cached, v_cached = past_key_values.update(
-                attn_state=(k.flatten(-2, -1), v.flatten(-2, -1)),
+                attn_state=attn_state,
                 layer_idx=self.layer_idx,
                 offset=q_len,
                 cache_kwargs=dict(window_size=self.window_size),
             )['attn_state']
-            if cache_has_content:
+            if self.window_size is not None and q_len > 1 and cached_attn_state is not None:
+                k_cached, v_cached = cached_attn_state
+                k = torch.cat([rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim), k], dim=1)
+                v = torch.cat([rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim), v], dim=1)
+                k = k[:, -(self.window_size + q_len - 1):]
+                v = v[:, -(self.window_size + q_len - 1):]
+            elif cached_attn_state is not None:
                 k = rearrange(k_cached, '... (h d) -> ... h d', d=self.head_dim)
                 v = rearrange(v_cached, '... (h d) -> ... h d', d=self.head_dim)
-            # left-padding: the first `kv_len - valid_len` cached keys are padding.
-            cache_start = None
-            if attention_mask is not None:
-                cache_start = (k.shape[1] - attention_mask.sum(-1)).to(torch.int32)
-            # single-token step -> optimized vector decode; chunked prefill -> tile kernel
-            decode_fn = parallax_decode_one_step if q_len == 1 else parallax_decode
-            o = decode_fn(q, r, k, v, window_size=self.window_size, cache_start=cache_start)
+            if cache_has_content or cu_seqlens is None:
+                # left-padding: the first `kv_len - valid_len` cached keys are padding.
+                cache_start = None
+                if cu_seqlens is None and attention_mask is not None:
+                    if attention_mask.shape[-1] < k.shape[1]:
+                        raise ValueError(
+                            f"attention_mask length ({attention_mask.shape[-1]}) must cover "
+                            f"cached KV length ({k.shape[1]})."
+                        )
+                    attention_mask = attention_mask[:, -k.shape[1]:]
+                    cache_start = (k.shape[1] - attention_mask.sum(-1)).to(torch.int32)
+                # single-token step -> optimized vector decode; chunked prefill -> tile kernel
+                decode_fn = parallax_decode_one_step if q_len == 1 else parallax_decode
+                o = decode_fn(q, r, k, v, window_size=self.window_size, cache_start=cache_start)
+            else:
+                o = parallel_parallax(q, r, k, v, window_size=self.window_size, cu_seqlens=cu_seqlens)
         elif cu_seqlens is None and attention_mask is not None:
             # Unpad to a single packed sequence (batch folded into the seq axis).
             q, (r, k, v), indices_q, cu_seqlens, _ = unpad_input(
@@ -182,7 +199,4 @@ class Parallax(nn.Module):
         o = rearrange(o, '... h d -> ... (h d)')
         o = self.o_proj(o)
 
-        if not output_attentions:
-            attentions = None
-
-        return o, attentions, past_key_values
+        return o, None, past_key_values

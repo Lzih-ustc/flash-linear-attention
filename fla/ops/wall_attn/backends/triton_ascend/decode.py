@@ -1,0 +1,328 @@
+# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+# For a list of all contributors, visit:
+#   https://github.com/fla-org/flash-linear-attention/graphs/contributors
+#
+# Wall attention, contributed by Tilde Research (Timor Averbuch, Dhruv Pai).
+# Heavily modified from fla/ops/gated_oja_rule/chunk.py.
+"""Triton-Ascend Ascend NPU implementation of the Wall cached decode entry.
+
+Registered under the ``wall_attn`` operation for ``parallel_wall_attn_decoding``;
+the public entry point stays in ``fla/ops/wall_attn/decode.py``. The kernel
+follows the default implementation's cached-decode contract, including the
+per-query causal and sliding-window bounds introduced upstream; the Ascend
+adaptations are host-side: head dimensions are zero-padded to
+``max(16, next_power_of_2(dim))`` so the in-kernel head-dim masks fold (a masked
+head-dim load trips a triton-ascend 3.2.2 permutation defect when ``K != BK``)
+and the output is sliced back to the original ``V``; the autotune configs carry
+only ``BT`` (``num_warps`` and ``num_stages`` are unsupported on the Ascend
+backend); and the launch passes ``ascend_compile_kwargs()`` (disables
+auto-multi-buffer) to bound UB usage. ``build_wall_kv_cache`` stays on the
+default implementation: it is pure torch and runs on NPU unchanged.
+"""
+
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+
+from fla.ops.utils.op import exp2, log2
+from fla.utils import ascend_compile_kwargs, autotune_cache_kwargs
+
+# Ascend: num_warps/num_stages are unsupported on this backend (see
+# .agents/skills/fla-ascend-performance); the sweep is BT only and stays small
+# so the autotuner does not pile up multi-minute compiles.
+WALL_DECODE_AUTOTUNE_CONFIGS = [
+    triton.Config({'BT': BT})
+    for BT in (16, 32)
+]
+
+
+@triton.autotune(
+    configs=WALL_DECODE_AUTOTUNE_CONFIGS,
+    key=['KV_CHUNKS_BUCKET', 'K', 'V', 'HQ', 'H', 'C'],
+    **autotune_cache_kwargs,
+)
+@triton.heuristics({
+    'USE_SINK_BIAS': lambda args: args['sink_bias'] is not None,
+    'USE_SCALAR_G': lambda args: args['g_scalar_cumsum'] is not None,
+    'USE_WINDOW': lambda args: args['W'] is not None,
+})
+@triton.jit(do_not_specialize=['T_kv', 'NC', 'KV_CHUNKS_BUCKET'])
+def parallel_wall_attn_decode_kernel(
+    q,                # [B, T_q, HQ, K]
+    k_tilde,          # [B, T_kv, HQ, K]  pre-rescaled keys (per-Q-head)
+    v,                # [B, T_kv, H,  V]
+    o,                # [B, T_q, HQ, V]
+    p_curr,           # [B, T_q, HQ, K]
+    r_cache,          # [B, NC,  HQ, K]  per-chunk anchors
+    g_scalar_cumsum,  # [B, T_kv, HQ] or None  (cache-side scalar cumsum; query-side at tail)
+    sink_bias,        # [HQ] or None
+    lse,              # [B, T_q, HQ]
+    scale,
+    s_qb,
+    s_qt,
+    s_qh,
+    s_ktb,
+    s_ktt,
+    s_kth,
+    s_vb,
+    s_vt,
+    s_vh,
+    s_pb,
+    s_pt,
+    s_ph,
+    s_rb,
+    s_rc,
+    s_rh,
+    s_gb,
+    s_gt,
+    s_gh,
+    s_sb,
+    T_q,
+    T_kv,
+    NC,
+    KV_CHUNKS_BUCKET,
+    W: tl.constexpr,
+    B: tl.constexpr,
+    H: tl.constexpr,
+    HQ: tl.constexpr,
+    G: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BS: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    C: tl.constexpr,
+    USE_SINK_BIAS: tl.constexpr,
+    USE_SCALAR_G: tl.constexpr,
+    USE_WINDOW: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    NV, NT = tl.cdiv(V, BV), tl.cdiv(T_q, BT)
+    i_v, i_t, i_bh = pid % NV, ((pid // NV) % NT).to(tl.int64), (pid // (NV * NT)).to(tl.int64)
+    i_b, i_hq = i_bh // HQ, i_bh % HQ
+    i_h = i_hq // G
+    RCP_LN2: tl.constexpr = 1.4426950216
+
+    bos_q = (i_b * T_q).to(tl.int64)
+
+    o_q = i_t * BT + tl.arange(0, BT)
+    # queries occupy the last T_q positions of the cache
+    o_q_global = T_kv - T_q + o_q
+    o_d = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_q = o_q < T_q
+    p_q = q + i_b * s_qb + i_hq * s_qh + o_q[:, None] * s_qt + o_d[None, :]
+    p_pq = p_curr + i_b * s_pb + i_hq * s_ph + o_q[:, None] * s_pt + o_d[None, :]
+    p_o = o + (bos_q * HQ + i_hq) * V + o_q[:, None] * (HQ * V) + o_v[None, :]
+    p_lse = lse + bos_q * HQ + i_hq + o_q * HQ
+
+    b_q = tl.load(p_q, mask=m_q[:, None] & (o_d[None, :] < K), other=0.0)
+    b_pq = tl.load(p_pq, mask=m_q[:, None] & (o_d[None, :] < K), other=0.0).to(tl.float32)
+
+    if USE_SCALAR_G:
+        g_base = g_scalar_cumsum + i_b * s_gb + i_hq * s_gh
+        b_cq = tl.load(g_base + o_q_global * s_gt, mask=m_q, other=0).to(tl.float32)
+
+    if USE_SINK_BIAS:
+        b_sink_bias = tl.load(sink_bias + i_hq * s_sb).to(tl.float32) * RCP_LN2
+
+    b_o = tl.zeros([BT, BV], dtype=tl.float32)
+    b_m = tl.full([BT], float('-inf'), dtype=tl.float32)
+    b_acc = tl.zeros([BT], dtype=tl.float32)
+
+    r_base = r_cache + i_b * s_rb + i_hq * s_rh
+    kt_base = k_tilde + i_b * s_ktb + i_hq * s_kth
+    v_base = v + i_b * s_vb + i_h * s_vh
+
+    i_end = tl.minimum(T_kv, T_kv - T_q + (i_t + 1) * BT)
+    i_start = tl.maximum((T_kv - T_q + i_t * BT - W + 1) // BS * BS, 0) if USE_WINDOW else 0
+
+    for i_s in range(i_start, i_end, BS):
+        i_c = i_s // C
+        o_k = (i_s + tl.arange(0, BS)).to(tl.int64)
+        m_k = o_k < T_kv
+        o_c = (i_c + tl.arange(0, 1)).to(tl.int64)
+        p_r = r_base + o_c[:, None] * s_rc + o_d[None, :]
+        b_R = tl.load(p_r, mask=(o_c[:, None] < NC) & (o_d[None, :] < K), other=0.0).to(tl.float32)
+        # dot in the cache's dtype: the rescale runs in fp32, so casting down to the
+        # (range-safe) storage dtype here loses only mantissa, matching training.
+        b_q_til = (b_q.to(tl.float32) * exp2(b_pq - b_R)).to(k_tilde.dtype.element_ty)
+
+        p_kt = kt_base + o_k[None, :] * s_ktt + o_d[:, None]
+        p_v = v_base + o_k[:, None] * s_vt + o_v[None, :]
+        b_kt = tl.load(p_kt, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0)
+        b_v = tl.load(p_v, mask=m_k[:, None] & (o_v[None, :] < V), other=0.0)
+
+        b_s = tl.dot(b_q_til, b_kt) * scale * RCP_LN2
+
+        if USE_SCALAR_G:
+            b_ck = tl.load(g_base + o_k * s_gt, mask=m_k, other=0).to(tl.float32)
+            b_s += b_cq[:, None] - b_ck[None, :]
+
+        m_s = m_k[None, :] & (o_k[None, :] <= o_q_global[:, None])
+        if USE_WINDOW:
+            m_s = m_s & (o_q_global[:, None] - o_k[None, :] < W)
+        b_s = tl.where(m_s, b_s, float('-inf'))
+
+        b_m, b_mp = tl.maximum(b_m, tl.max(b_s, 1)), b_m
+        b_mw = tl.where(b_m == float('-inf'), 0., b_m)
+        b_r = exp2(b_mp - b_mw)
+        b_p = exp2(b_s - b_mw[:, None])
+        b_acc = b_acc * b_r + tl.sum(b_p, 1)
+        b_o = b_o * b_r[:, None] + tl.dot(b_p.to(b_v.dtype), b_v)
+
+    if USE_SINK_BIAS:
+        b_m = tl.where(b_m == float('-inf'), 0., b_m)
+        b_acc += exp2(b_sink_bias - b_m)
+
+    b_o = b_o / b_acc[:, None]
+    b_m += log2(b_acc)
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_q[:, None] & (o_v[None, :] < V))
+    if i_v == 0:
+        tl.store(p_lse, b_m.to(p_lse.dtype.element_ty), mask=m_q)
+
+
+def parallel_wall_attn_decoding_npu(
+    q: torch.Tensor,
+    v: torch.Tensor,
+    p_curr: torch.Tensor,
+    k_tilde: torch.Tensor,
+    r_cache: torch.Tensor,
+    sink_bias: torch.Tensor | None,
+    scale: float,
+    cache_chunk_size: int,
+    g_scalar_cumsum: torch.Tensor | None = None,
+    window_size: int | None = None,
+):
+    r"""Wall decode with a pre-rescaled KV cache.
+
+    Use this directly from modeling code; it does NOT share a signature with
+    `parallel_wall_attn_fwd`. The caller is responsible for picking which to
+    call (e.g. training vs. cached generation).
+
+    Shapes:
+        q        : ``[B, T_q,  HQ, K]``  current queries
+        v        : ``[B, T_kv, H,  V]``  cached values (standard layout)
+        p_curr   : ``[B, T_q,  HQ, K]``  per-channel prefix at the current rows
+        k_tilde  : ``[B, T_kv, HQ, K]``  pre-rescaled keys (see `build_wall_kv_cache`)
+        r_cache  : ``[B, NC,   HQ, K]``  per-chunk anchors, ``NC = ceil(T_kv / C)``
+        g_scalar_cumsum : ``[B, T_kv, HQ]`` or ``None``  optional FoX-style scalar gate
+
+    The queries are the last ``T_q`` tokens of the cache:
+    query ``i`` attends to positions up to ``T_kv - T_q + i``,
+    limited to the last ``window_size`` positions when provided.
+
+    Returns ``(o, lse)`` with ``o.shape == [B, T_q, HQ, V]``.
+    """
+    C = cache_chunk_size
+    B, T_q, HQ, K = q.shape
+    _, T_kv, H, V = v.shape
+    NC = r_cache.shape[1]
+    G = HQ // H
+    # the bucket selects an autotune config; exact T_kv determines the causal bounds
+    KV_CHUNKS_BUCKET = triton.next_power_of_2(max(1, triton.cdiv(T_kv, C)))
+
+    if k_tilde.shape != (B, T_kv, HQ, K):
+        raise ValueError(f"k_tilde shape {k_tilde.shape} != expected {(B, T_kv, HQ, K)}")
+    if r_cache.shape != (B, NC, HQ, K):
+        raise ValueError(f"r_cache shape {r_cache.shape} != expected {(B, NC, HQ, K)}")
+    if p_curr.shape != (B, T_q, HQ, K):
+        raise ValueError(f"p_curr shape {p_curr.shape} != expected {(B, T_q, HQ, K)}")
+    if g_scalar_cumsum is not None and g_scalar_cumsum.shape != (B, T_kv, HQ):
+        raise ValueError(f"g_scalar_cumsum shape {g_scalar_cumsum.shape} != expected {(B, T_kv, HQ)}")
+    if T_kv > NC * C:
+        raise ValueError(f"NC*C ({NC * C}) < T_kv ({T_kv}); cache anchors do not cover cache")
+    if HQ % H != 0:
+        raise ValueError(f"HQ ({HQ}) must be divisible by H ({H})")
+
+    for t in (q, v, p_curr, k_tilde, r_cache):
+        if t.stride(-1) != 1:
+            raise ValueError("decode tensors must be contiguous in the last (K or V) dim")
+    if g_scalar_cumsum is not None and g_scalar_cumsum.stride(-1) != 1:
+        raise ValueError("g_scalar_cumsum must be contiguous in the last dim")
+
+    # Ascend: zero-pad the head dims so the in-kernel head-dim masks fold; the
+    # output is sliced back to the original V before returning.
+    V_orig = V
+    pad_k = max(16, triton.next_power_of_2(K)) - K
+    pad_v = max(16, triton.next_power_of_2(V)) - V
+    if pad_k:
+        q = F.pad(q, (0, pad_k))
+        p_curr = F.pad(p_curr, (0, pad_k))
+        k_tilde = F.pad(k_tilde, (0, pad_k))
+        r_cache = F.pad(r_cache, (0, pad_k))
+        K += pad_k
+    if pad_v:
+        v = F.pad(v, (0, pad_v))
+        V += pad_v
+
+    BK = min(256, max(16, triton.next_power_of_2(K)))
+    BV = min(64, max(16, triton.next_power_of_2(V)))
+    NV = triton.cdiv(V, BV)
+    assert triton.cdiv(K, BK) == 1, "decode kernel requires K <= 256"
+
+    o = torch.empty(B, T_q, HQ, V, dtype=v.dtype, device=q.device)
+    lse = torch.empty(B, T_q, HQ, dtype=torch.float, device=q.device)
+
+    s_gb, s_gt, s_gh = (
+        (g_scalar_cumsum.stride(0), g_scalar_cumsum.stride(1), g_scalar_cumsum.stride(2))
+        if g_scalar_cumsum is not None
+        else (0, 0, 0)
+    )
+    s_sb = sink_bias.stride(0) if sink_bias is not None else 0
+
+    def grid(meta):
+        return (NV * triton.cdiv(T_q, meta['BT']) * B * HQ,)
+    parallel_wall_attn_decode_kernel[grid](
+        q=q,
+        k_tilde=k_tilde,
+        v=v,
+        o=o,
+        p_curr=p_curr,
+        r_cache=r_cache,
+        g_scalar_cumsum=g_scalar_cumsum,
+        sink_bias=sink_bias,
+        lse=lse,
+        scale=scale,
+        s_qb=q.stride(0),
+        s_qt=q.stride(1),
+        s_qh=q.stride(2),
+        s_ktb=k_tilde.stride(0),
+        s_ktt=k_tilde.stride(1),
+        s_kth=k_tilde.stride(2),
+        s_vb=v.stride(0),
+        s_vt=v.stride(1),
+        s_vh=v.stride(2),
+        s_pb=p_curr.stride(0),
+        s_pt=p_curr.stride(1),
+        s_ph=p_curr.stride(2),
+        s_rb=r_cache.stride(0),
+        s_rc=r_cache.stride(1),
+        s_rh=r_cache.stride(2),
+        s_gb=s_gb,
+        s_gt=s_gt,
+        s_gh=s_gh,
+        s_sb=s_sb,
+        T_q=T_q,
+        T_kv=T_kv,
+        NC=NC,
+        KV_CHUNKS_BUCKET=KV_CHUNKS_BUCKET,
+        W=window_size,
+        B=B,
+        H=H,
+        HQ=HQ,
+        G=G,
+        K=K,
+        V=V,
+        BS=C,
+        BK=BK,
+        BV=BV,
+        C=C,
+        **ascend_compile_kwargs(),
+    )
+    return (o[..., :V_orig] if pad_v else o), lse

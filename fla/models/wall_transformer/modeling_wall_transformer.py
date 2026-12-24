@@ -10,32 +10,28 @@
 from __future__ import annotations
 
 import math
-import warnings
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
+from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
-from transformers.modeling_utils import PreTrainedModel
 from transformers.utils import logging
 from transformers.utils.deprecation import deprecate_kwarg
 
 from fla.layers.wall_attn import WallAttention
-from fla.models.utils import Cache, FLAGenerationMixin
+from fla.models.generation_utils import FLAGenerationMixin
+from fla.models.modeling_utils import FLAForCausalLM, FLAModel, FLAPreTrainedModel
 from fla.models.wall_transformer.configuration_wall_transformer import WallTransformerConfig
-from fla.modules import FusedCrossEntropyLoss, FusedLinearCrossEntropyLoss, RMSNorm
 from fla.modules import GatedMLP as WallTransformerMLP
-from fla.modules.l2warp import l2_warp
+from fla.modules import RMSNorm
 from fla.ops.attnres import fused_attnres
 
 if TYPE_CHECKING:
     from transformers.processing_utils import Unpack
 
+    from fla.models.cache_utils import Cache
 
-try:
-    from transformers.modeling_layers import GradientCheckpointingLayer
-except ImportError:
-    from fla.models.modeling_layers import GradientCheckpointingLayer
 
 logger = logging.get_logger(__name__)
 
@@ -172,7 +168,7 @@ class WallTransformerBlock(GradientCheckpointingLayer):
         return outputs
 
 
-class WallTransformerPreTrainedModel(PreTrainedModel):
+class WallTransformerPreTrainedModel(FLAPreTrainedModel):
 
     config_class = WallTransformerConfig
     base_model_prefix = 'model'
@@ -231,7 +227,7 @@ class WallTransformerPreTrainedModel(PreTrainedModel):
                     p /= math.sqrt(num_residuals_per_layer * self.config.num_hidden_layers)
 
 
-class WallTransformerModel(WallTransformerPreTrainedModel):
+class WallTransformerModel(WallTransformerPreTrainedModel, FLAModel):
 
     def __init__(
         self,
@@ -259,12 +255,6 @@ class WallTransformerModel(WallTransformerPreTrainedModel):
 
         self.post_init()
 
-    def get_input_embeddings(self):
-        return self.embeddings
-
-    def set_input_embeddings(self, value):
-        self.embeddings = value
-
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -277,89 +267,22 @@ class WallTransformerModel(WallTransformerPreTrainedModel):
         return_dict: bool | None = None,
         **kwargs: Unpack[Any],
     ) -> tuple | BaseModelOutputWithPast:
-        if output_attentions:
-            warnings.warn(
-                "`WallTransformerModel` does not support output attention weights now, "
-                "so `output_attentions` is set to `False`.",
-            )
-            output_attentions = False
-        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
-        output_hidden_states = output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
-        use_cache = use_cache if use_cache is not None else (self.config.use_cache if not self.training else False)
-        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
-
-        # retrieve input_ids and inputs_embeds
-        if input_ids is not None and inputs_embeds is not None:
-            raise ValueError("You cannot specify both input_ids and inputs_embeds at the same time")
-        if input_ids is None and inputs_embeds is None:
-            raise ValueError("You have to specify either input_ids or inputs_embeds")
-
-        if use_cache and not isinstance(past_key_values, Cache):
-            past_key_values = Cache.from_legacy_cache(past_key_values)
-
-        if inputs_embeds is None:
-            inputs_embeds = self.embeddings(input_ids)
-
-        # embed positions
-        hidden_states = inputs_embeds
-
-        # list of completed block summaries (kept as separate tensors so
-        # `fused_attnres` can ingest them via its pointer-table API
-        # without an upstream `torch.cat`); the running `prefix_sum`
-        # rides on `hidden_states` itself.
-        attnres_states: list[torch.Tensor] | None = None
-
-        all_hidden_states = () if output_hidden_states else None
-        all_attns = () if output_attentions else None
-        for layer in self.layers:
-            if output_hidden_states:
-                all_hidden_states += (hidden_states,)
-
-            hidden_states, attentions, past_key_values, attnres_states = layer(
-                hidden_states,
-                attention_mask=attention_mask,
-                past_key_values=past_key_values,
-                output_attentions=output_attentions,
-                use_cache=use_cache,
-                attnres_states=attnres_states,
-                **kwargs,
-            )
-
-            if output_attentions:
-                all_attns += (attentions,)
-
-        if self.use_attnres:
-            # top-level attnres aggregation; `self.norm` is folded into the
-            # kernel via `output_rms_weight` so we don't double-norm.
-            residuals = [*attnres_states, hidden_states]
-            hidden_states = fused_attnres(
-                query=self.res_proj.weight,
-                residuals=residuals,
-                rms_weight=self.res_norm.weight,
-                output_rms_weight=self.norm.weight,
-                rms_eps=self.res_norm.eps,
-            )
-        else:
-            hidden_states = self.norm(hidden_states)
-
-        # add hidden states from the last decoder layer
-        if output_hidden_states:
-            all_hidden_states += (hidden_states,)
-
-        if not return_dict:
-            return tuple(v for v in [hidden_states, past_key_values, all_hidden_states, all_attns] if v is not None)
-
-        return BaseModelOutputWithPast(
-            last_hidden_state=hidden_states,
+        return super().forward(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            inputs_embeds=inputs_embeds,
             past_key_values=past_key_values,
-            hidden_states=all_hidden_states,
-            attentions=all_attns,
+            use_cache=use_cache,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+            **kwargs,
         )
 
 
-class WallTransformerForCausalLM(WallTransformerPreTrainedModel, FLAGenerationMixin):
+class WallTransformerForCausalLM(WallTransformerPreTrainedModel, FLAForCausalLM, FLAGenerationMixin):
 
-    _tied_weights_keys = ["lm_head.weight"]
+    _tied_weights_keys = {"lm_head.weight": "model.embeddings.weight"}
 
     def __init__(self, config):
         super().__init__(config)
@@ -370,24 +293,6 @@ class WallTransformerForCausalLM(WallTransformerPreTrainedModel, FLAGenerationMi
 
         # Initialize weights and apply final processing
         self.post_init()
-
-    def get_input_embeddings(self):
-        return self.model.embeddings
-
-    def set_input_embeddings(self, value):
-        self.model.embeddings = value
-
-    def get_output_embeddings(self):
-        return self.lm_head
-
-    def set_output_embeddings(self, new_embeddings):
-        self.lm_head = new_embeddings
-
-    def set_decoder(self, decoder):
-        self.model = decoder
-
-    def get_decoder(self):
-        return self.model
 
     @deprecate_kwarg("num_logits_to_keep", version="4.50", new_name="logits_to_keep")
     def forward(
@@ -401,63 +306,21 @@ class WallTransformerForCausalLM(WallTransformerPreTrainedModel, FLAGenerationMi
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
-        logits_to_keep: int | None = 0,
+        logits_to_keep: int | torch.Tensor | None = 0,
+        num_items_in_batch: int | torch.Tensor | None = None,
         **kwargs: Unpack[Any],
     ) -> tuple | CausalLMOutputWithPast:
-        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
-        output_hidden_states = (
-            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
-        )
-        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
-
-        outputs = self.model(
+        return super().forward(
             input_ids=input_ids,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
             inputs_embeds=inputs_embeds,
+            past_key_values=past_key_values,
+            labels=labels,
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
+            logits_to_keep=logits_to_keep,
+            num_items_in_batch=num_items_in_batch,
             **kwargs,
-        )
-
-        hidden_states = outputs[0]
-
-        loss, logits = None, None
-        if not self.config.fuse_linear_cross_entropy or labels is None:
-            logits = self.lm_head(
-                hidden_states
-                if labels is not None or logits_to_keep is None
-                else hidden_states[:, -logits_to_keep:]
-            )
-        if labels is not None:
-            if getattr(self, 'criterion', None) is None:
-                if self.config.fuse_linear_cross_entropy:
-                    criterion = FusedLinearCrossEntropyLoss(use_l2warp=self.config.use_l2warp)
-                elif self.config.fuse_cross_entropy:
-                    criterion = FusedCrossEntropyLoss(inplace_backward=True)
-                else:
-                    criterion = nn.CrossEntropyLoss()
-            else:
-                criterion = self.criterion
-            # Enable model parallelism
-            labels = labels.to(hidden_states.device)
-            labels = torch.cat((labels[..., 1:], torch.full_like(labels[:, :1], criterion.ignore_index)), 1)
-            if self.config.fuse_linear_cross_entropy:
-                loss = criterion(hidden_states, labels, self.lm_head.weight, self.lm_head.bias)
-            else:
-                loss = criterion(logits.view(labels.numel(), -1), labels.view(-1))
-                loss = l2_warp(loss, logits) if self.config.use_l2warp else loss
-
-        if not return_dict:
-            output = (logits,) + outputs[1:]
-            return (loss,) + output if loss is not None else output
-
-        return CausalLMOutputWithPast(
-            loss=loss,
-            logits=logits,
-            past_key_values=outputs.past_key_values,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
         )

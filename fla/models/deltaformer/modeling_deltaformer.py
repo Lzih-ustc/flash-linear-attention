@@ -7,33 +7,29 @@
 
 from __future__ import annotations
 
-import warnings
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
-from transformers.modeling_utils import PreTrainedModel
+from transformers.modeling_layers import GradientCheckpointingLayer
+from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.utils import logging
 from transformers.utils.deprecation import deprecate_kwarg
 
 from fla.layers.deltaformer import DeltaFormerAttention
 from fla.models.deltaformer.configuration_deltaformer import DeltaFormerConfig
-from fla.models.utils import Cache, FLAUnsupportedCacheGenerationMixin
-from fla.modules import FusedCrossEntropyLoss, FusedLinearCrossEntropyLoss, RMSNorm
+from fla.models.generation_utils import FLAUnsupportedCacheGenerationMixin
+from fla.models.modeling_utils import FLAForCausalLM, FLAModel, FLAPreTrainedModel
 from fla.modules import GatedMLP as DeltaFormerMLP
-from fla.modules.l2warp import l2_warp
+from fla.modules import RMSNorm
 from fla.ops.attnres import fused_attnres
-
-try:
-    from transformers.modeling_layers import GradientCheckpointingLayer
-except ImportError:
-    from fla.models.modeling_layers import GradientCheckpointingLayer
 
 logger = logging.get_logger(__name__)
 
 if TYPE_CHECKING:
     from transformers.processing_utils import Unpack
+
+    from fla.models.cache_utils import Cache
 
 
 class DeltaFormerBlock(GradientCheckpointingLayer):
@@ -150,7 +146,7 @@ class DeltaFormerBlock(GradientCheckpointingLayer):
         return outputs
 
 
-class DeltaFormerPreTrainedModel(PreTrainedModel):
+class DeltaFormerPreTrainedModel(FLAPreTrainedModel):
 
     config_class = DeltaFormerConfig
     base_model_prefix = 'model'
@@ -180,7 +176,7 @@ class DeltaFormerPreTrainedModel(PreTrainedModel):
             module.reset_parameters()
 
 
-class DeltaFormerModel(DeltaFormerPreTrainedModel):
+class DeltaFormerModel(DeltaFormerPreTrainedModel, FLAModel):
 
     def __init__(self, config: DeltaFormerConfig):
         super().__init__(config)
@@ -201,98 +197,10 @@ class DeltaFormerModel(DeltaFormerPreTrainedModel):
 
         self.post_init()
 
-    def get_input_embeddings(self):
-        return self.embeddings
 
-    def set_input_embeddings(self, value):
-        self.embeddings = value
+class DeltaFormerForCausalLM(DeltaFormerPreTrainedModel, FLAForCausalLM, FLAUnsupportedCacheGenerationMixin):
 
-    def forward(
-        self,
-        input_ids: torch.LongTensor | None = None,
-        attention_mask: Optional[torch.Tensor] = None,  # noqa
-        inputs_embeds: torch.FloatTensor | None = None,
-        past_key_values: Cache | list[torch.FloatTensor] | None = None,
-        use_cache: bool | None = None,
-        output_attentions: bool | None = None,
-        output_hidden_states: bool | None = None,
-        return_dict: bool | None = None,
-        **kwargs: Unpack[dict],
-    ) -> tuple | BaseModelOutputWithPast:
-        if output_attentions:
-            warnings.warn(
-                "`DeltaFormerModel` does not support output attention weights now, "
-                "so `output_attentions` is set to `False`.",
-            )
-            output_attentions = False
-        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
-        output_hidden_states = output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
-        use_cache = use_cache if use_cache is not None else (self.config.use_cache if not self.training else False)
-        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
-
-        if input_ids is not None and inputs_embeds is not None:
-            raise ValueError("You cannot specify both input_ids and inputs_embeds at the same time")
-        if input_ids is None and inputs_embeds is None:
-            raise ValueError("You have to specify either input_ids or inputs_embeds")
-
-        if inputs_embeds is None:
-            inputs_embeds = self.embeddings(input_ids)
-        hidden_states = inputs_embeds
-
-        if use_cache and not isinstance(past_key_values, Cache):
-            past_key_values = Cache.from_legacy_cache(past_key_values)
-
-        attnres_states: list[torch.Tensor] | None = None
-
-        all_hidden_states = () if output_hidden_states else None
-        all_attns = () if output_attentions else None
-        for layer in self.layers:
-            if output_hidden_states:
-                all_hidden_states += (hidden_states,)
-
-            hidden_states, attentions, past_key_values, attnres_states = layer(
-                hidden_states,
-                attention_mask=attention_mask,
-                past_key_values=past_key_values,
-                use_cache=use_cache,
-                output_attentions=output_attentions,
-                attnres_states=attnres_states,
-                **kwargs,
-            )
-
-            if output_attentions:
-                all_attns += (attentions,)
-
-        if self.use_attnres:
-            # top-level attnres aggregation; `self.norm` is folded into the
-            # kernel via `output_rms_weight` so we don't double-norm.
-            residuals = [*attnres_states, hidden_states]
-            hidden_states = fused_attnres(
-                query=self.res_proj.weight,
-                residuals=residuals,
-                rms_weight=self.res_norm.weight,
-                output_rms_weight=self.norm.weight,
-                rms_eps=self.res_norm.eps,
-            )
-        else:
-            hidden_states = self.norm(hidden_states)
-
-        if output_hidden_states:
-            all_hidden_states += (hidden_states,)
-
-        if not return_dict:
-            return tuple(i for i in [hidden_states, past_key_values, all_hidden_states, all_attns] if i is not None)
-        return BaseModelOutputWithPast(
-            last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
-            hidden_states=all_hidden_states,
-            attentions=all_attns,
-        )
-
-
-class DeltaFormerForCausalLM(DeltaFormerPreTrainedModel, FLAUnsupportedCacheGenerationMixin):
-
-    _tied_weights_keys = ["lm_head.weight"]
+    _tied_weights_keys = {"lm_head.weight": "model.embeddings.weight"}
 
     def __init__(self, config: DeltaFormerConfig):
         super().__init__(config)
@@ -302,12 +210,6 @@ class DeltaFormerForCausalLM(DeltaFormerPreTrainedModel, FLAUnsupportedCacheGene
 
         self.post_init()
 
-    def get_input_embeddings(self):
-        return self.model.get_input_embeddings()
-
-    def set_input_embeddings(self, value):
-        self.model.set_input_embeddings(value)
-
     def tie_weights(self, *args, **kwargs):
         """Tie weights for the model. Accepts any arguments for transformers version compatibility."""
         # Use _tie_or_clone_weights if available (older transformers), otherwise rely on parent class
@@ -316,18 +218,6 @@ class DeltaFormerForCausalLM(DeltaFormerPreTrainedModel, FLAUnsupportedCacheGene
         else:
             # For newer transformers, rely on _tied_weights_keys
             super().tie_weights(*args, **kwargs)
-
-    def get_output_embeddings(self):
-        return self.lm_head
-
-    def set_output_embeddings(self, new_embeddings):
-        self.lm_head = new_embeddings
-
-    def set_decoder(self, decoder):
-        self.model = decoder
-
-    def get_decoder(self):
-        return self.model
 
     @deprecate_kwarg("num_logits_to_keep", version="4.50", new_name="logits_to_keep")
     def forward(
@@ -341,10 +231,11 @@ class DeltaFormerForCausalLM(DeltaFormerPreTrainedModel, FLAUnsupportedCacheGene
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
         labels: torch.LongTensor | None = None,
-        logits_to_keep: int | None = 0,
+        logits_to_keep: int | torch.Tensor | None = 0,
+        num_items_in_batch: int | torch.Tensor | None = None,
         **kwargs: Unpack[dict],
     ) -> tuple | CausalLMOutputWithPast:
-        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        return_dict = return_dict if return_dict is not None else self.config.return_dict
 
         outputs = self.model(
             input_ids=input_ids,
@@ -359,31 +250,13 @@ class DeltaFormerForCausalLM(DeltaFormerPreTrainedModel, FLAUnsupportedCacheGene
         )
 
         hidden_states = outputs[0]
-        # For fused linear cross-entropy we do not materialize logits for the full sequence
-        logits = None if self.config.fuse_linear_cross_entropy and labels is not None else self.lm_head(
-            hidden_states
-            if labels is not None or logits_to_keep is None
-            else hidden_states[:, -logits_to_keep:]
-        )
 
-        loss = None
-        if labels is not None:
-            if getattr(self, 'criterion', None) is None:
-                if self.config.fuse_linear_cross_entropy:
-                    criterion = FusedLinearCrossEntropyLoss(use_l2warp=self.config.use_l2warp)
-                elif self.config.fuse_cross_entropy:
-                    criterion = FusedCrossEntropyLoss(inplace_backward=True)
-                else:
-                    criterion = nn.CrossEntropyLoss()
-            else:
-                criterion = self.criterion
-            labels = labels.to(hidden_states.device)
-            labels = torch.cat((labels[..., 1:], torch.full_like(labels[:, :1], criterion.ignore_index)), 1)
-            if self.config.fuse_linear_cross_entropy:
-                loss = criterion(hidden_states, labels, self.lm_head.weight, self.lm_head.bias)
-            else:
-                loss = criterion(logits.view(labels.numel(), -1), labels.view(-1))
-                loss = l2_warp(loss, logits) if self.config.use_l2warp else loss
+        loss, logits = self._compute_logits_and_loss(
+            hidden_states=hidden_states,
+            labels=labels,
+            logits_to_keep=logits_to_keep,
+            num_items_in_batch=num_items_in_batch,
+        )
 
         if not return_dict:
             output = (logits,) + outputs[1:]

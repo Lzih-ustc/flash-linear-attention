@@ -6,12 +6,16 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 import os
-from importlib import import_module
 
 import pytest
 import torch
 
-from fla.ops.utils import chunk_global_cumsum, chunk_local_cumsum
+from fla.ops.utils import (
+    chunk_global_cumsum,
+    chunk_local_cumsum,
+    chunk_local_cumsum_scalar,
+    chunk_local_cumsum_vector,
+)
 from fla.utils import IS_NPU, assert_close, device
 
 
@@ -20,8 +24,9 @@ from fla.utils import IS_NPU, assert_close, device
 @pytest.mark.parametrize("reverse", [False, True])
 def test_local_cumsum_graph_sentinels(monkeypatch, vector, reverse):
     """Sentinels between valid tasks must not read state or terminate the task loop."""
-    module = import_module("fla.ops.utils.backends.triton_ascend.cumsum")
-    monkeypatch.setattr(module, "get_multiprocessor_count", lambda: 1)
+    from fla.ops.utils.triton_ascend import cumsum
+
+    monkeypatch.setattr(cumsum, 'get_multiprocessor_count', lambda: 1)
     torch.manual_seed(42)
     shape = (1, 128, 2, 32) if vector else (1, 128, 2)
     s = torch.randn(shape, device=device)
@@ -48,17 +53,18 @@ def reversed_cumsum(x, dim=-1):
     return x.flip(dim).cumsum(dim).flip(dim).to(dtype)
 
 
-def test_scalar_reversed_cumsum_preserves_small_suffix():
+@pytest.mark.parametrize(('B', 'H'), [(1, 1), (2050, 32)], ids=['B1-H1', 'B2050-H32'])
+def test_scalar_reversed_cumsum_preserves_small_suffix(B: int, H: int):
     prefix = torch.full((32,), 1e8, dtype=torch.float, device=device)
     suffix = torch.ones(32, dtype=torch.float, device=device)
-    s = torch.cat((prefix, suffix)).reshape(1, 64, 1)
-    expected_suffix = torch.arange(32, 0, -1, dtype=torch.float, device=device)
+    s = torch.cat((prefix, suffix)).reshape(1, 64, 1).expand(B, 64, H).contiguous()
+    expected_suffix = torch.arange(32, 0, -1, dtype=torch.float, device=device).view(1, 32, 1).expand(B, 32, H)
 
     local = chunk_local_cumsum(s, chunk_size=64, reverse=True)
     global_ = chunk_global_cumsum(s, reverse=True)
 
-    torch.testing.assert_close(local[0, 32:, 0], expected_suffix, rtol=0, atol=0)
-    torch.testing.assert_close(global_[0, 32:, 0], expected_suffix, rtol=0, atol=0)
+    torch.testing.assert_close(local[:, 32:], expected_suffix, rtol=0, atol=0)
+    torch.testing.assert_close(global_[:, 32:], expected_suffix, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -238,10 +244,18 @@ def test_local_cumsum(
     tri = chunk_local_cumsum(s, chunk_size=C)
     assert_close('local_cumsum', ref, tri, 1e-3)
 
+    ref = torch.cat([reversed_cumsum(s[:, i:i+C, :].float(), 1) for i in range(0, T, C)], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
+
     s = torch.randn(B, T, H, D, dtype=dtype).to(device)
     ref = torch.cat([s[:, i:i+C, :].float().cumsum(1) for i in range(0, T, C)], 1)
     tri = chunk_local_cumsum(s, chunk_size=C)
     assert_close('local_cumsum', ref, tri, 1e-3)
+
+    ref = torch.cat([reversed_cumsum(s[:, i:i+C, :].float(), 1) for i in range(0, T, C)], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
 
 
 @pytest.mark.parametrize(
@@ -281,6 +295,13 @@ def test_local_cumsum_varlen(
     tri = chunk_local_cumsum(s, chunk_size=C, cu_seqlens=cu_seqlens)
     assert_close('local_cumsum', ref, tri, 1e-3)
 
+    ref = torch.cat([
+        torch.cat([reversed_cumsum(s[:, i:min(end, i+C), :].float(), 1) for i in range(start, end, C)], 1)
+        for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist(), strict=False)
+    ], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True, cu_seqlens=cu_seqlens)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
+
     s = torch.randn(1, T, H, D, dtype=dtype).to(device)
     ref = torch.cat([
         torch.cat([s[:, i:min(end, i+C), :].float().cumsum(1) for i in range(start, end, C)], 1)
@@ -288,3 +309,34 @@ def test_local_cumsum_varlen(
     ], 1)
     tri = chunk_local_cumsum(s, chunk_size=C, cu_seqlens=cu_seqlens)
     assert_close('local_cumsum', ref, tri, 1e-3)
+
+    ref = torch.cat([
+        torch.cat([reversed_cumsum(s[:, i:min(end, i+C), :].float(), 1) for i in range(start, end, C)], 1)
+        for start, end in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist(), strict=False)
+    ], 1)
+    tri = chunk_local_cumsum(s, chunk_size=C, reverse=True, cu_seqlens=cu_seqlens)
+    assert_close('local_reversed_cumsum', ref, tri, 1e-3)
+
+
+@pytest.mark.parametrize('vector', [False, True], ids=['scalar', 'vector'])
+def test_local_cumsum_public_helpers_noncontiguous(vector: bool):
+    """The exported local-cumsum helpers must accept non-contiguous views."""
+    torch.manual_seed(42)
+    B, T, H, T_pad, H_pad = 2, 32, 8, 48, 16
+    if vector:
+        clean = torch.randn(B, T, H, 8, device=device, dtype=torch.float32)
+        buf = torch.full((B, T_pad, H_pad, 8), -9999.0, device=device, dtype=torch.float32)
+        buf[:, :T, :H] = clean
+        view = buf[:, :T, :H]
+        helper = chunk_local_cumsum_vector
+    else:
+        clean = torch.randn(B, T, H, device=device, dtype=torch.float32)
+        buf = torch.full((B, T_pad, H_pad), -9999.0, device=device, dtype=torch.float32)
+        buf[:, :T, :H] = clean
+        view = buf[:, :T, :H]
+        helper = chunk_local_cumsum_scalar
+    assert not view.is_contiguous()
+    ref = chunk_local_cumsum(clean, chunk_size=16)
+    out = helper(view, chunk_size=16)
+    assert out.is_contiguous()
+    assert_close('local_cumsum_noncontiguous', ref, out, 1e-3)

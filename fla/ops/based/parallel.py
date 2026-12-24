@@ -9,7 +9,9 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.ops.based.normalize import BasedNormalizeFunction, sum_splits
+from fla.ops.utils.op import unflatten_program_id
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, is_ascend_950
 
 # Based: An Educational and Effective Sequence Mixer
 # https://hazyresearch.stanford.edu/blog/2023-12-11-zoology2-based
@@ -34,7 +36,8 @@ def parallel_based_fwd_kernel(
     BV: tl.constexpr,
 ):
     # i_c: chunk index. used for sequence parallelism
-    i_kv, i_c, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_kv, i_c = unflatten_program_id(tl.cdiv(K, BK) * tl.cdiv(V, BV))
+    i_bh = tl.program_id(1).to(tl.int64)
     NV = tl.cdiv(V, BV)
     i_k = i_kv // (NV)
     i_v = i_kv % (NV)
@@ -223,6 +226,7 @@ def _parallel_based_bwd_dkv(
     BV: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
+    MASK_TAIL: tl.constexpr,
 ):
     # compute dk dv
     o_t = i_c * BTL + tl.arange(0, BTL)
@@ -245,7 +249,12 @@ def _parallel_based_bwd_dkv(
         p_dz = dz + i_bh * T + i + tl.arange(0, BTS)
         b_q = tl.load(p_q, mask=m_q, other=0.0)  # [BK, BTS]
         b_do = tl.load(p_do, mask=m_o, other=0.0).to(b_q.dtype)  # [BV, BTS]
-        b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
+        # Ascend 950 can leave invalid lanes in the transposed load after conversion.
+        if MASK_TAIL:
+            b_do = tl.where(m_o, b_do, 0.0)
+            b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T, other=0.0)
+        else:
+            b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
         b_s = tl.dot(b_k.to(b_q.dtype), b_q, allow_tf32=False) * scale  # [BTL, BTS]
         b_s2 = 1 + b_s + 0.5 * b_s * b_s
         b_dv = tl.dot(b_s2.to(b_q.dtype), tl.trans(b_do), b_dv, allow_tf32=False)
@@ -267,7 +276,11 @@ def _parallel_based_bwd_dkv(
         p_dz = dz + i_bh * T + i + tl.arange(0, BTS)
         b_q = tl.load(p_q, mask=m_q, other=0.0)  # [BD, BQ]
         b_do = tl.load(p_do, mask=m_o, other=0.0).to(b_q.dtype)
-        b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
+        if MASK_TAIL:
+            b_do = tl.where(m_o, b_do, 0.0)
+            b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T, other=0.0)
+        else:
+            b_dz = tl.load(p_dz, mask=(i + tl.arange(0, BTS)) < T)
         # [BK, BQ]
         m_s = o_k[:, None] <= o_q[None, :]
         b_s = tl.dot(b_k, b_q, allow_tf32=False) * scale
@@ -313,8 +326,10 @@ def parallel_based_bwd_kernel(
     BTS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    MASK_TAIL: tl.constexpr,
 ):
-    i_kv, i_c, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    i_kv, i_c = unflatten_program_id(tl.cdiv(K, BK) * tl.cdiv(V, BV))
+    i_bh = tl.program_id(1).to(tl.int64)
     NV = tl.cdiv(V, BV)
     i_k = i_kv // (NV)
     i_v = i_kv % NV
@@ -327,7 +342,7 @@ def parallel_based_bwd_kernel(
     _parallel_based_bwd_dkv(
         i_bh, i_c, i_k, i_v,
         q, k, v, do, dz, dk, dv,
-        scale, T, B, H, BTL, BTS, BK, BV, K, V,
+        scale, T, B, H, BTL, BTS, BK, BV, K, V, MASK_TAIL,
     )
 
 
@@ -347,7 +362,7 @@ class ParallelBasedFunction(torch.autograd.Function):
         num_warps = 4
         NK = triton.cdiv(K, BK)
         NV = triton.cdiv(V, BV)
-        grid = (NK * NV, triton.cdiv(T, BTL), B * H)
+        grid = (NK * NV * triton.cdiv(T, BTL), B * H)
 
         assert NK == 1, "will encounter some synchronization issue if not."
 
@@ -370,7 +385,7 @@ class ParallelBasedFunction(torch.autograd.Function):
         )
         ctx.save_for_backward(q, k, v)
         ctx.scale = scale
-        return o.sum(0).to(q.dtype), z.sum(0).to(q.dtype)
+        return o[0], z[0]
 
     @staticmethod
     @input_guard
@@ -387,7 +402,7 @@ class ParallelBasedFunction(torch.autograd.Function):
         num_warps = 4
         NK = triton.cdiv(K, BK)
         NV = triton.cdiv(V, BV)
-        grid = (NK * NV, triton.cdiv(T, BTL), B * H)
+        grid = (NK * NV * triton.cdiv(T, BTL), B * H)
 
         assert NK == 1, "will encounter some synchronization issue if not"
 
@@ -407,11 +422,12 @@ class ParallelBasedFunction(torch.autograd.Function):
             BTS=BTS,
             BK=BK,
             BV=BV,
+            MASK_TAIL=is_ascend_950 and T % BTL != 0,
             num_warps=num_warps,
             num_stages=num_stages,
         )
 
-        return dq.sum(0).to(q.dtype), dk.sum(0).to(k.dtype), dv.sum(0).to(v.dtype), None
+        return sum_splits(dq).to(q.dtype), sum_splits(dk).to(k.dtype), dv[0].to(v.dtype), None
 
 
 triton_parallel_based = ParallelBasedFunction.apply
@@ -430,6 +446,7 @@ def parallel_based(
     q, k, v = map(lambda x: x.transpose(1, 2), (q, k, v))
     o, z = triton_parallel_based(q, k, v, scale)
     if use_norm:
-        o = o / (z[..., None] + 1e-6)
-    o = o.transpose(1, 2)
-    return o.to(q.dtype)
+        o = BasedNormalizeFunction.apply(o, z, q.dtype)
+    else:
+        o = o.to(q.dtype)
+    return o.transpose(1, 2)

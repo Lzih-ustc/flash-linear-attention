@@ -10,16 +10,20 @@ from .attn import Attention
 from .based import BasedLinearAttention
 from .bitattn import BitAttention
 from .comba import Comba
+from .cyfa import CyclicFlowAttention
 from .delta_net import DeltaNet
 from .deltaformer import DeltaFormerAttention
 from .forgetting_attn import ForgettingAttention
 from .gated_deltanet import GatedDeltaNet
 from .gated_deltaproduct import GatedDeltaProduct
 from .gdn2 import GatedDeltaNet2
+from .gka import GatedKalmaNet
 from .gla import GatedLinearAttention
 from .gsa import GatedSlotAttention
+from .gsa2 import GatedSlotAttention2
 from .hgrn import HGRNAttention
 from .hgrn2 import HGRN2Attention
+from .iso_kdn import IsotropicKalmanDeltaNetwork
 from .kda import KimiDeltaAttention
 from .lightnet import LightNetAttention
 from .linear_attn import LinearAttention
@@ -27,6 +31,7 @@ from .log_linear_mamba2 import LogLinearMamba2
 from .mamba import Mamba
 from .mamba2 import Mamba2
 from .mamba3 import Mamba3
+from .memory_attn import MemoryAttention
 from .mesa_net import MesaNet
 from .mla import MultiheadLatentAttention
 from .moba import MoBA
@@ -43,6 +48,7 @@ from .rebased import ReBasedLinearAttention
 from .rodimus import RodimusAttention, SlidingWindowSharedKeyAttention
 from .rwkv6 import RWKV6Attention
 from .rwkv7 import RWKV7Attention
+from .stickbreaking_attn import StickBreakingAttention
 from .wall_attn import WallAttention
 from .yoco import YOCOCrossAttention, YOCOGatedRetention, YOCOSharedKVBuilder
 
@@ -52,16 +58,20 @@ __all__ = [
     'BasedLinearAttention',
     'BitAttention',
     'Comba',
+    'CyclicFlowAttention',
     'DeltaFormerAttention',
     'DeltaNet',
     'ForgettingAttention',
     'GatedDeltaNet',
     'GatedDeltaNet2',
     'GatedDeltaProduct',
+    'GatedKalmaNet',
     'GatedLinearAttention',
     'GatedSlotAttention',
+    'GatedSlotAttention2',
     'HGRN2Attention',
     'HGRNAttention',
+    'IsotropicKalmanDeltaNetwork',
     'KimiDeltaAttention',
     'LightNetAttention',
     'LinearAttention',
@@ -69,6 +79,7 @@ __all__ = [
     'Mamba',
     'Mamba2',
     'Mamba3',
+    'MemoryAttention',
     'MesaNet',
     'MoBA',
     'MomAttention',
@@ -86,6 +97,7 @@ __all__ = [
     'ReBasedLinearAttention',
     'RodimusAttention',
     'SlidingWindowSharedKeyAttention',
+    'StickBreakingAttention',
     'WallAttention',
     'YOCOCrossAttention',
     'YOCOGatedRetention',

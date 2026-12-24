@@ -15,7 +15,7 @@ from fla.ops.attn.parallel import parallel_attn_bwd_preprocess
 from fla.ops.nsa.compression import parallel_nsa_compression
 from fla.ops.nsa.utils import _bitonic_merge
 from fla.ops.utils import prepare_block_csr, prepare_chunk_indices, prepare_chunk_offsets, prepare_lens, prepare_token_indices
-from fla.ops.utils.op import exp, log
+from fla.ops.utils.op import exp, log, unflatten_program_id
 from fla.ops.utils.pooling import mean_pooling
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, check_shared_mem, contiguous
 
@@ -210,7 +210,7 @@ def parallel_nsa_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     USE_BLOCK_COUNTS: tl.constexpr,
 ):
-    i_t, i_v, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    i_t, i_v, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     # k/v: [B, TK, H, *], q: [B, TQ, HQ, K], block_indices: [B, TQ, H, S], lse: [B, TQ, HQ]; G = HQ // H
 
@@ -283,8 +283,8 @@ def parallel_nsa_fwd_kernel(
             # [G, BV]
             b_o = b_o * b_r[:, None] + tl.dot(b_p.to(b_q.dtype), b_v)
 
-    b_o = b_o / b_acc[:, None]
-    b_m += log(b_acc)
+    b_o = tl.where(b_acc[:, None] > 0, b_o / b_acc[:, None], 0.0)
+    b_m = tl.where(b_acc > 0, b_m + log(b_acc), 0.0)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_o)
     if i_v == 0:
         tl.store(p_lse, b_m.to(p_lse.dtype.element_ty))
@@ -331,7 +331,7 @@ def parallel_nsa_bwd_kernel_dq(
     IS_VARLEN: tl.constexpr,
     USE_BLOCK_COUNTS: tl.constexpr,
 ):
-    i_t, i_v, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1), tl.program_id(2).to(tl.int64)
+    i_t, i_v, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
 
     all = B * T.to(tl.int64)
@@ -430,7 +430,7 @@ def _prune_dkv_bq(configs, nargs, **kwargs):
     prune_configs_by={'early_config_prune': _prune_dkv_bq},
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'TC'])
 def parallel_nsa_bwd_kernel_dkv(
     q,
     k,
@@ -452,14 +452,14 @@ def parallel_nsa_bwd_kernel_dkv(
     G: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
-    TC: tl.constexpr,
+    TC,
     BS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
     BQ: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_v, i_blk = tl.program_id(0), tl.program_id(1).to(tl.int64)
+    i_v, i_blk = unflatten_program_id(tl.cdiv(V, BV))
     all = B * T.to(tl.int64)
     if IS_VARLEN:
         i_c, i_h = i_blk // H, i_blk % H
@@ -710,7 +710,7 @@ def parallel_nsa_bwd(
         BK=BK,
         BV=BV,
     )
-    dq = dq.sum(0)
+    dq = dq[0]
 
     if cu_seqlens is not None and chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BS)
@@ -730,7 +730,7 @@ def parallel_nsa_bwd(
         block_size=block_size,
     )
     NB = chunk_indices.shape[0] * H if cu_seqlens is not None else B * H * M
-    grid = (NV, NB)
+    grid = (NV * NB,)
     parallel_nsa_bwd_kernel_dkv[grid](
         q=q,
         k=k,
@@ -757,7 +757,7 @@ def parallel_nsa_bwd(
         BK=BK,
         BV=BV,
     )
-    dk = dk.sum(0)
+    dk = dk[0]
     return dq, dk, dv
 
 
@@ -906,6 +906,9 @@ def parallel_nsa(
     if cu_seqlens is not None:
         if isinstance(cu_seqlens, tuple):
             cu_seqlens_q, cu_seqlens_k = cu_seqlens
+            # both backward passes treat a tuple as mismatched boundaries, even for padded self-attention
+            if q.shape[1] == k.shape[1] and (cu_seqlens_q is cu_seqlens_k or torch.equal(cu_seqlens_q, cu_seqlens_k)):
+                cu_seqlens = cu_seqlens_q
         else:
             cu_seqlens_q = cu_seqlens_k = cu_seqlens
     else:

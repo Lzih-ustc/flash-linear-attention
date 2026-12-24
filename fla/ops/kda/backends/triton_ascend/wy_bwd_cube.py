@@ -7,11 +7,9 @@
 
 """Cube-friendly batched GEMM WY backward for KDA on Ascend NPU.
 
-On Ascend 910B NPUs, the multi-kernel Triton WY backward path is predominantly
-Vector-Core bound for dense long-context workloads. This module expresses the
-dense KDA WY backward (`dq, dk, dv, db, dg, dA`) as chunk-sliced, grouped
-`torch.bmm` GEMMs that map directly onto Ascend Cube units, followed by an
-FP32 epilogue, while keeping peak intermediate memory bounded via `nt_slice`.
+Expresses the dense KDA WY backward (`dq, dk, dv, db, dg, dA`) as chunk-sliced,
+grouped `torch.bmm` GEMMs that map directly onto Ascend Cube units, followed by
+an FP32 epilogue, while bounding peak intermediate memory via `nt_slice`.
 """
 
 from __future__ import annotations
@@ -24,8 +22,12 @@ _TRIL_MASK_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
 
 
 def use_wy_cube_npu() -> bool:
-    """Return True unless explicitly disabled via FLA_NPU_KDA_WY_CUBE=0."""
-    return os.environ.get("FLA_NPU_KDA_WY_CUBE", "1").strip().lower() not in ("0", "false", "no")
+    """Return True when the opt-in Ascend Cube WY backward path is enabled.
+
+    Set ``FLA_NPU_KDA_WY_CUBE=1`` to enable. Defaults to disabled (``0``) so
+    existing Triton-Ascend WY backward behavior remains unchanged unless opted in.
+    """
+    return os.environ.get("FLA_NPU_KDA_WY_CUBE", "0").strip().lower() in ("1", "true", "yes")
 
 
 def _default_nt_slice() -> int:
@@ -89,7 +91,7 @@ def chunk_kda_bwd_wy_dqkg_cube_npu(
         nt_slice: Number of chunks processed per slice to bound peak memory
 
     Returns:
-        (dq, dk, dv2, db, dg, dA) matching upstream chunk_kda_bwd_wy_dqkg_fused.
+        (dq, dk, dv2, db, dg, dA) matching chunk_kda_bwd_wy_dqkg_npu.
     """
     B, T, H, K = q.shape
     HV, V = v.shape[2], v.shape[-1]
@@ -103,11 +105,7 @@ def chunk_kda_bwd_wy_dqkg_cube_npu(
 
     device = q.device
     NT = (T + BT - 1) // BT
-
-    if HV != H:
-        rep = HV // H
-        q = q.repeat_interleave(rep, dim=2)
-        k = k.repeat_interleave(rep, dim=2)
+    gva_rep = HV // H if HV != H else 1
 
     dq = torch.empty((B, T, HV, K), device=device, dtype=torch.float32)
     dk = torch.empty((B, T, HV, K), device=device, dtype=torch.float32)
@@ -127,8 +125,11 @@ def chunk_kda_bwd_wy_dqkg_cube_npu(
         need_pad = t_len < S * BT
         M = B * S * HV
 
-        def _slice_to_m(x: torch.Tensor, last_dim: int | None) -> torch.Tensor:
+        def _slice_to_m(x: torch.Tensor, last_dim: int | None, repeat_h: int = 1) -> torch.Tensor:
             xs = x[:, t0:t1]
+            if repeat_h > 1:
+                # Expand GVA heads inside the chunk slice so extra memory stays O(nt_slice).
+                xs = xs.repeat_interleave(repeat_h, dim=2)
             if need_pad:
                 p = S * BT - t_len
                 if last_dim is None:
@@ -149,8 +150,8 @@ def chunk_kda_bwd_wy_dqkg_cube_npu(
         h_mm = h_f.to(matmul_dtype) if h_f.dtype != matmul_dtype else h_f
         dh_mm = dh_f.to(matmul_dtype) if dh_f.dtype != matmul_dtype else dh_f
 
-        q_m = _slice_to_m(q, K)
-        k_m = _slice_to_m(k, K)
+        q_m = _slice_to_m(q, K, repeat_h=gva_rep)
+        k_m = _slice_to_m(k, K, repeat_h=gva_rep)
         v_m = _slice_to_m(v, V)
         vn_m = _slice_to_m(v_new, V)
         do_m = _slice_to_m(do, V)

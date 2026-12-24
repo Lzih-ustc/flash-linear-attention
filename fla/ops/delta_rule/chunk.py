@@ -7,7 +7,7 @@
 
 import torch
 
-from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
+from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fwd_o
 from fla.ops.delta_rule.wy_fast import prepare_wy_repr_bwd, prepare_wy_repr_fwd, recompute_w_u_fwd
@@ -47,6 +47,7 @@ def chunk_delta_rule_fwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del w, u
 
     o = chunk_fwd_o(
         q=q,
@@ -95,6 +96,7 @@ def chunk_delta_rule_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del u
     dv = chunk_bwd_dv_local(
         q=q,
         k=k,
@@ -134,6 +136,7 @@ def chunk_delta_rule_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+    del w, h, dh, v_new
     dk2, dv, db = prepare_wy_repr_bwd(
         k=k,
         v=v,

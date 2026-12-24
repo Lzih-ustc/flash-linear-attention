@@ -19,13 +19,13 @@ from einops import rearrange, repeat
 from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
 from fla.modules import RMSNorm, ShortConvolution
 from fla.modules.feature_map import ReLUFeatureMap, SwishFeatureMap, T2RFeatureMap
-from fla.modules.layernorm import rms_norm_linear
+from fla.modules.norm.layernorm import rms_norm_linear
 from fla.ops.gsa import chunk_gsa, fused_recurrent_gsa
 
 if TYPE_CHECKING:
     from transformers.processing_utils import Unpack
 
-    from fla.models.utils import Cache
+    from fla.models.cache_utils import Cache
 
 
 class GatedSlotAttention(nn.Module):
@@ -208,9 +208,10 @@ class GatedSlotAttention(nn.Module):
                 v=v,
                 s=s,
                 g=f,
+                scale=self.scale,
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
-                scale=self.scale,
+                state_v_first=True,
                 cu_seqlens=cu_seqlens,
             )
         elif mode == 'chunk':
@@ -220,9 +221,10 @@ class GatedSlotAttention(nn.Module):
                 v=v,
                 s=s,
                 g=f,
+                scale=self.scale,
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
-                scale=self.scale,
+                state_v_first=True,
                 cu_seqlens=cu_seqlens,
             )
         else:
@@ -237,7 +239,14 @@ class GatedSlotAttention(nn.Module):
         )
 
         o = rearrange(o, '... h d -> ... (h d)')
-        o = rms_norm_linear(F.silu(o), self.g_norm.weight, self.g_norm.bias, self.o_proj.weight, self.o_proj.bias)
+        o = rms_norm_linear(
+            F.silu(o),
+            self.g_norm.weight,
+            self.g_norm.bias,
+            self.o_proj.weight,
+            self.o_proj.bias,
+            eps=self.g_norm.eps,
+        )
         o = repad_hidden_states(o, indices, batch_size, q_len)
 
         return o, None, past_key_values
