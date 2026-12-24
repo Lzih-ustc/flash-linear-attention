@@ -14,6 +14,10 @@ import triton
 import triton.language as tl
 from triton.runtime import driver
 
+from fla.ops.kda.backends.triton_ascend.wy_bwd_cube import (
+    chunk_kda_bwd_wy_dqkg_cube_npu,
+    use_wy_cube_npu,
+)
 from fla.ops.utils import prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.graph import get_static_buffer
 from fla.ops.utils.op import exp2
@@ -783,6 +787,24 @@ def chunk_kda_bwd_wy_dqkg_fused_npu(
     BT = chunk_size
     if BT % _BC != 0:
         raise ValueError(f'KDA Ascend bwd requires chunk_size % {_BC} == 0, got {BT}')
+    if use_wy_cube_npu() and cu_seqlens is None and not use_graph and BT == 64:
+        return chunk_kda_bwd_wy_dqkg_cube_npu(
+            q=q,
+            k=k,
+            v=v,
+            v_new=v_new,
+            g=g,
+            beta=beta,
+            A=A,
+            h=h,
+            do=do,
+            dh=dh,
+            dv=dv,
+            scale=scale,
+            state_v_first=state_v_first,
+            chunk_size=BT,
+        )
+
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
